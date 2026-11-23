@@ -147,7 +147,8 @@ class SpotSelectionTests(unittest.TestCase):
             self.assertEqual(counts.spot_count.tolist(), [0, 1, 0])
             measurements = pd.read_csv(save_focus_measurements_csv([r], folder))
             self.assertEqual(measurements.focus_id.tolist(), [1])
-            self.assertEqual(measurements.selection_status.tolist(), ['accepted'])
+            self.assertNotIn('selection_status', measurements.columns)
+            self.assertNotIn('watershed_status', measurements.columns)
             self.assertNotIn('gaussian_fit_r2', measurements.columns)
 
     def test_volume_filtered_measurements_match_counts_and_number_within_nucleus(self):

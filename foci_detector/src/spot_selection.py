@@ -5,6 +5,7 @@ import math
 
 import numpy as np
 from src.foci_measurement import watershed_export_record, focus_numbers_within_nuclei
+from src.spatial_analysis import colocalize_candidates, size_bin
 
 FWHM_FACTOR = 2 * math.sqrt(2 * math.log(2))
 
@@ -155,6 +156,51 @@ def apply_spot_selection(result, limits=None):
         setattr(result, f'nucleus{i}_count', result.nucleus_counts.get(i, 0))
     result.spot_selection = selection
     return selection
+
+
+def apply_secondary_selection(result, limits=None):
+    candidates = tuple(getattr(result, 'secondary_spot_candidates', ()) or ())
+    selection = select_candidates(candidates, limits)
+    ids = sorted(result.nucleus_blobs)
+    counts = {nucleus_id: 0 for nucleus_id in ids}
+    for candidate, status in zip(candidates, selection.statuses):
+        if status == 'accepted':
+            counts[candidate.nucleus_id] = counts.get(candidate.nucleus_id, 0) + 1
+    result.secondary_spot_selection = selection
+    result.secondary_nucleus_counts = counts
+    return selection
+
+
+def accepted_candidates(result, secondary=False):
+    if secondary:
+        candidates = tuple(getattr(result, 'secondary_spot_candidates', ()) or ())
+        selection = getattr(result, 'secondary_spot_selection', None)
+    else:
+        candidates = tuple(getattr(result, 'spot_candidates', ()) or ())
+        selection = getattr(result, 'spot_selection', None)
+    if selection is None:
+        return candidates
+    return tuple(candidate for candidate, status in zip(candidates, selection.statuses)
+                 if status == 'accepted')
+
+
+def refresh_colocalization(result, cutoff_um=None):
+    result.colocalization_cutoff_um = cutoff_um
+    result.colocalization_matches = colocalize_candidates(
+        accepted_candidates(result), accepted_candidates(result, secondary=True), cutoff_um)
+    return result.colocalization_matches
+
+
+def candidate_analysis_record(candidate, size_cutoffs=(), envelope_cutoff=None):
+    record = dict(candidate.measurement)
+    _, label = size_bin(record.get('watershed_volume_um3'), size_cutoffs)
+    envelope = record.get('nuclear_envelope_distance_um')
+    record.update(
+        size_bin=label,
+        near_nuclear_envelope=(envelope <= envelope_cutoff
+                               if envelope is not None and envelope_cutoff is not None else None),
+    )
+    return record
 
 
 def selection_warnings(result):

@@ -13,16 +13,18 @@ from scipy.ndimage import (
 )
 
 from src.utils import (
-    open_image, extract_channels, channel_contrast_limits,
+    open_image, extract_channels, extract_channel, channel_contrast_limits,
     smart_downsample_factors, resolve_voxel_size_um,
 )
 from src.foci_measurement import FocusMeasurement, measure_foci_native
 from src.spot_selection import (
     SpotSearchSettings, SpotSizeLimits, SpotCandidate, FWHM_FACTOR, apply_spot_selection,
+    apply_secondary_selection, refresh_colocalization,
 )
+from src.spatial_analysis import annotate_focus_distances
 from src.nuclei_segmenter import segment_nuclei
 from src.cellpose_backend import label_counts
-from src.display import prepare_display_channels
+from src.display import prepare_display_channels, prepare_foci_display
 from src.focus_deduplication import consolidate_z_duplicates
 from src.memory import (
     ImageWorkspace, using_workspace, allocate, release, blocks, filter_volume,
@@ -120,10 +122,19 @@ class DetectionResult:
     spot_search_diagnostics: dict | None = None
     uncertain_counts: dict | None = None
     processed_foci: np.ndarray | None = None
+    processed_secondary_foci: np.ndarray | None = None
     processed_nuclei: np.ndarray | None = None
     processed_foci_limits: tuple | None = None
     roi_channel: int = 2
     spot_channel: int = 1
+    secondary_spot_channel: int | None = None
+    secondary_spot_stack: np.ndarray | None = None
+    secondary_focus_measurements: list[FocusMeasurement] | None = None
+    secondary_spot_candidates: tuple[SpotCandidate, ...] | None = None
+    secondary_spot_selection: object = None
+    secondary_nucleus_counts: dict | None = None
+    colocalization_cutoff_um: float | None = None
+    colocalization_matches: list[dict] | None = None
 
 
 # ============================================================
@@ -706,6 +717,8 @@ def run_detection(
     spot_search_settings=None,
     z_trim_planes: int = 0,
     spot_size_limits=None,
+    secondary_spot_channel: int | None = None,
+    colocalization_cutoff_um: float | None = None,
 ) -> DetectionResult:
     if spot_params is None:
         spot_params = {}
@@ -723,6 +736,12 @@ def run_detection(
     )
     report(f'Opening {Path(file_path).name}')
     img = open_image(file_path)
+    if secondary_spot_channel is not None:
+        secondary_spot_channel = int(secondary_spot_channel)
+        if secondary_spot_channel in (roi_channel, spot_channel):
+            raise ValueError('Secondary foci channel must differ from the nucleus and primary foci channels.')
+        if not 0 <= secondary_spot_channel < img.shape[1]:
+            raise ValueError(f'Secondary foci channel {secondary_spot_channel} is unavailable in {Path(file_path).name}.')
     scale = (smart_downsample_factors(file_path, img.shape)
              if smart_downsample else (1, 1, 1))
     processed_shape = tuple(int(np.ceil(length / factor))
@@ -733,7 +752,8 @@ def run_detection(
     if processed_shape[0] - 2 * z_trim_planes < 3:
         raise ValueError('Detection requires at least three processing Z slices after any explicit trimming.')
     # Conservative peak: retained channels/masks plus filter/statistics scratch.
-    current_workspace().ensure_space(int(np.prod(processed_shape)) * 48)
+    current_workspace().ensure_space(int(np.prod(processed_shape)) *
+                                     (52 if secondary_spot_channel is not None else 48))
     if scale != (1, 1, 1):
         report(f'Smart CZI reduction: {scale[0]}x Z, {scale[1]}x Y, {scale[2]}x X; '
                f'processing {processed_shape[0]}x{processed_shape[1]}x{processed_shape[2]}')
@@ -744,11 +764,18 @@ def run_detection(
         spot_channel=spot_channel,
         downsample_factors=scale,
     )
+    secondary_spot_stack = None
+    if secondary_spot_channel is not None:
+        report(f'Reading secondary foci channel {secondary_spot_channel}')
+        secondary_spot_stack = extract_channel(
+            img, secondary_spot_channel, downsample_factors=scale, reducer='max')
 
     # Keep the full acquisition by default: end slices can contain genuine foci.
     if z_trim_planes:
         roi_stack = roi_stack[z_trim_planes:-z_trim_planes]
         spot_stack = spot_stack[z_trim_planes:-z_trim_planes]
+        if secondary_spot_stack is not None:
+            secondary_spot_stack = secondary_spot_stack[z_trim_planes:-z_trim_planes]
 
     report('Segmenting nuclei')
     seg = segment_nuclei(roi_stack, z_trim=0, validation_params=nucleus_params,
@@ -777,9 +804,39 @@ def run_detection(
         calibration_source=calibration_source,
         trimmed_z_planes=z_trim_planes,
     )
+    annotate_focus_distances(
+        ordered_detections, focus_measurements, seg['roi_labels_3d'],
+        processing_spacing,
+    )
+
+    secondary_measurements = []
+    secondary_candidates = ()
+    if secondary_spot_stack is not None:
+        report(f'Detecting secondary foci channel {secondary_spot_channel}')
+        secondary_det = detect_spots(
+            spot_stack=secondary_spot_stack,
+            roi_mask_3d=seg['roi_mask_3d'], roi_labels_3d=seg['roi_labels_3d'],
+            search_settings=search, voxel_size_um_zyx=processing_spacing, **spot_params)
+        secondary_ordered = [(i, blob) for i, blobs in secondary_det['nucleus_blobs'].items()
+                             for blob in blobs]
+        secondary_measurements = measure_foci_native(
+            image=img, spot_channel=secondary_spot_channel,
+            nucleus_blobs=secondary_ordered, voxel_size_um_zyx=voxel_size,
+            processing_scale_zyx=scale, source_image=Path(file_path).name,
+            calibration_source=calibration_source, trimmed_z_planes=z_trim_planes)
+        annotate_focus_distances(
+            secondary_ordered, secondary_measurements, seg['roi_labels_3d'],
+            processing_spacing)
+        secondary_candidates = tuple(
+            SpotCandidate.create(i, blob, measurement)
+            for (i, blob), measurement in zip(secondary_ordered, secondary_measurements))
 
     processed_nuclei, processed_foci = prepare_display_channels(
         roi_stack, spot_stack, processing_spacing)
+    processed_secondary_foci = (
+        prepare_foci_display(secondary_spot_stack, processing_spacing)
+        if secondary_spot_stack is not None else None
+    )
     foci_limits = (0., 1.)
     searched = np.asarray(det['searched_sigmas_xy']) * FWHM_FACTOR * np.sqrt(np.prod(processing_spacing[1:]))
     warnings = []
@@ -836,9 +893,17 @@ def run_detection(
         spot_candidates=candidates,
         spot_search_diagnostics=diagnostics,
         processed_foci=processed_foci,
+        processed_secondary_foci=processed_secondary_foci,
         processed_nuclei=processed_nuclei,
         processed_foci_limits=tuple(foci_limits),
         roi_channel=roi_channel, spot_channel=spot_channel,
+        secondary_spot_channel=secondary_spot_channel,
+        secondary_spot_stack=secondary_spot_stack,
+        secondary_focus_measurements=secondary_measurements,
+        secondary_spot_candidates=secondary_candidates,
+        colocalization_cutoff_um=colocalization_cutoff_um,
     )
     apply_spot_selection(result, selection_limits)
+    apply_secondary_selection(result, selection_limits)
+    refresh_colocalization(result, colocalization_cutoff_um)
     return result

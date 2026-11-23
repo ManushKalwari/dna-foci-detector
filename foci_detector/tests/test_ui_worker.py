@@ -24,7 +24,9 @@ class WorkerUITests(unittest.TestCase):
         self.app.controls.size_mode.setCurrentText('Automatic')
         self.app.controls.minimum_size.setValue(.2)
         self.app.controls.maximum_size.setValue(10.)
-        self.app.controls.image_view.setCurrentText('Processed')
+        self.app.controls.stain_view.setCurrentText('Both')
+        self.app.controls.show_spots.setChecked(True)
+        self.app.controls.show_boundary.setChecked(True)
         self.app.controls.minimum_spot_volume.setValue(.2)
         self.app.refresh_controls()
         def points_layer(data, **kwargs):
@@ -138,7 +140,8 @@ class WorkerUITests(unittest.TestCase):
         args, kwargs = self.app.viewer.add_labels.call_args
         labels = args[0]
         self.assertEqual(labels.shape, (16, 32, 32))
-        self.assertEqual(kwargs['name'], 'Accepted nuclei (1)')
+        self.assertEqual(kwargs['name'], 'Nuclear boundary')
+        self.assertEqual(self.app.state['boundary_layer'].contour, 1)
         np.testing.assert_array_equal(kwargs['scale'], (1, 1, 1))
         np.testing.assert_array_equal(kwargs['translate'], (5, 0, 0))
         self.assertEqual(int(labels[0, 0, 0].compute()), 1)
@@ -146,7 +149,7 @@ class WorkerUITests(unittest.TestCase):
         np.testing.assert_array_equal(points, [[5, 4, 5]])
         self.app.viewer.dims.set_point.assert_called_with(0, 5)
         settings = self.app.viewer.add_points.call_args_list[-1].kwargs
-        self.assertEqual(settings['face_color'], 'red')
+        self.assertEqual(settings['face_color'], 'magenta')
         self.assertEqual(settings['canvas_size_limits'][0], 10)
         self.assertFalse(settings['out_of_slice_display'])
 
@@ -167,6 +170,40 @@ class WorkerUITests(unittest.TestCase):
         self.assertEqual(image.args[0].shape[0], 26)
         np.testing.assert_array_equal(image.kwargs['translate'], (1, 1, 1))
         np.testing.assert_array_equal(self.app.state['accepted_layer'].data, [[13, 4, 7]])
+
+    def test_dual_stain_view_groups_images_and_toggles_overlays(self):
+        grid = np.ones((5, 8, 8), dtype=np.uint8)
+        result = SimpleNamespace(
+            img=np.zeros((5, 4, 8, 8)), roi_labels_3d=grid, _workspace=None,
+            file_stem='dual', spot_channel=1, secondary_spot_channel=3,
+            processed_foci=grid, processed_secondary_foci=grid,
+            blobs_filtered=np.empty((0, 4)),
+        )
+        viewer = self.app.viewer
+        viewer.reset_mock()
+        viewer.add_image.side_effect = [SimpleNamespace(), SimpleNamespace()]
+        viewer.add_points.side_effect = [SimpleNamespace(), SimpleNamespace()]
+        try:
+            self.app.show_results([result])
+            names = [call.kwargs['name'] for call in viewer.mock_calls
+                     if call[0] in ('add_image', 'add_points')]
+            self.assertEqual(names, ['Channel 1', 'Channel 1 spots',
+                                     'Channel 3', 'Channel 3 spots'])
+            _, primary_image, primary_spots = self.app.state['stain_layers'][0]
+            _, secondary_image, secondary_spots = self.app.state['stain_layers'][1]
+            self.app.controls.stain_view.setCurrentText('Secondary')
+            self.assertFalse(primary_image.visible)
+            self.assertFalse(primary_spots.visible)
+            self.assertTrue(secondary_image.visible)
+            self.assertTrue(secondary_spots.visible)
+            self.app.controls.show_spots.setChecked(False)
+            self.assertTrue(secondary_image.visible)
+            self.assertFalse(secondary_spots.visible)
+            self.app.controls.show_boundary.setChecked(False)
+            self.assertFalse(self.app.state['boundary_layer'].visible)
+        finally:
+            viewer.add_image.side_effect = None
+            viewer.add_points.side_effect = None
 
     def test_results_open_on_slice_with_most_spots_and_keep_all_coordinates(self):
         blobs = np.array([[1, 4, 5, 3], [9, 8, 9, 3], [9, 16, 18, 4]], dtype=np.float32)

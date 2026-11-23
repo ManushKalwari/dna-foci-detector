@@ -49,6 +49,7 @@ class FocusMeasurement:
     gaussian_fit_status: str = "not_run"
     measurement_status: str = "not_run"
     qc_flags: str = ""
+    nuclear_envelope_distance_um: float | None = None
 
     def to_record(self) -> dict:
         return asdict(self)
@@ -57,7 +58,6 @@ class FocusMeasurement:
 FOCUS_MEASUREMENT_CSV_COLUMNS = [
     'source_image', 'focus_id', 'nucleus_id',
     'width_x_um', 'width_y_um', 'depth_z_um', 'volume_um3',
-    'selection_status', 'watershed_status',
 ]
 
 

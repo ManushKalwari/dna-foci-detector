@@ -2,16 +2,19 @@
 from qtpy.QtCore import Qt, Signal
 from qtpy.QtWidgets import (
     QWidget, QScrollArea, QVBoxLayout, QFormLayout, QGroupBox, QLabel,
-    QComboBox, QDoubleSpinBox, QPushButton, QToolButton,
+    QComboBox, QDoubleSpinBox, QPushButton, QToolButton, QLineEdit, QCheckBox,
 )
 
 from src.spot_selection import SpotSearchSettings, SpotSizeLimits
+from src.spatial_analysis import SpatialAnalysisSettings, parse_size_cutoffs
 
 
 class DetectionControls(QScrollArea):
     changed = Signal()
     view_changed = Signal()
     volume_changed = Signal()
+    channel_changed = Signal()
+    analysis_changed = Signal()
 
     def __init__(self, file_widget, export_widget):
         super().__init__()
@@ -70,6 +73,17 @@ class DetectionControls(QScrollArea):
 
         self.spots_group, spots = section('Spots')
         mode_form = QFormLayout()
+        self.primary_channel = QComboBox()
+        for index, name in enumerate(('DNA', 'Foci', 'AF488', 'Ch4')):
+            self.primary_channel.addItem(f'{index}: {name}', index)
+        self.primary_channel.setCurrentIndex(1)
+        self.secondary_channel = QComboBox()
+        self.secondary_channel.addItem('Off', None)
+        for index, name in enumerate(('DNA', 'Foci', 'AF488', 'Ch4')):
+            self.secondary_channel.addItem(f'{index}: {name}', index)
+        self.secondary_channel.setCurrentIndex(0)
+        mode_form.addRow('Primary foci channel', self.primary_channel)
+        mode_form.addRow('Secondary foci channel', self.secondary_channel)
         self.size_mode = QComboBox()
         self.size_mode.addItems(['Automatic', 'Custom range'])
         mode_form.addRow('Spot sizes', self.size_mode)
@@ -98,6 +112,7 @@ class DetectionControls(QScrollArea):
         self.custom_range.setVisible(False)
         volume_form = QFormLayout()
         self.minimum_spot_volume = number(.2, maximum=1000000.)
+        self.minimum_spot_volume.setKeyboardTracking(True)
         self.minimum_spot_volume.setSpecialValueText('Off (keep all)')
         self.minimum_spot_volume.setToolTip(
             'Count only spots with measured watershed volume strictly greater than this value. '
@@ -108,6 +123,23 @@ class DetectionControls(QScrollArea):
         self.volume_note = QLabel('Count spots with watershed volume above this limit. Zero keeps all.')
         self.volume_note.setWordWrap(True)
         spots.addWidget(self.volume_note)
+        analysis_form = QFormLayout()
+        self.size_cutoffs = QLineEdit('0.05, 0.1, 0.2')
+        self.size_cutoffs.setToolTip(
+            'Comma-separated watershed-volume boundaries. Produces non-overlapping size bins.')
+        self.envelope_cutoff = number(.5, maximum=1000.)
+        self.envelope_cutoff.setSpecialValueText('Off')
+        self.colocalization_cutoff = number(.5, maximum=1000.)
+        self.colocalization_cutoff.setSpecialValueText('Off')
+        analysis_form.addRow('Size cutoffs (µm³)', self.size_cutoffs)
+        analysis_form.addRow('Envelope proximity (µm)', self.envelope_cutoff)
+        analysis_form.addRow('Colocalization distance (µm)', self.colocalization_cutoff)
+        spots.addLayout(analysis_form)
+        self.spatial_note = QLabel(
+            'Distances use 3D calibrated focus centers. Secondary-channel colocalization is one-to-one '
+            'within each nucleus.')
+        self.spatial_note.setWordWrap(True)
+        spots.addWidget(self.spatial_note)
         self.error = QLabel()
         self.error.setStyleSheet('color: #ff9b9b;')
         self.error.setWordWrap(True)
@@ -121,9 +153,17 @@ class DetectionControls(QScrollArea):
 
         _, review = section('View & Export')
         view_form = QFormLayout()
-        self.image_view = QComboBox()
-        self.image_view.addItems(['Processed', 'Raw'])
-        view_form.addRow('Image view', self.image_view)
+        self.stain_view = QComboBox()
+        self.stain_view.addItems(['Both', 'Primary', 'Secondary'])
+        view_form.addRow('Stains', self.stain_view)
+        self.stain_view_label = view_form.labelForField(self.stain_view)
+        self.show_spots = QCheckBox('Show spots')
+        self.show_boundary = QCheckBox('Nuclear boundary')
+        self.show_spots.setChecked(True)
+        self.show_boundary.setChecked(True)
+        view_form.addRow(self.show_spots)
+        view_form.addRow(self.show_boundary)
+        self.set_secondary_view_available(False)
         review.addLayout(view_form)
         self.preview_button = QPushButton('View in 3D')
         self.preview_button.setToolTip(
@@ -140,9 +180,21 @@ class DetectionControls(QScrollArea):
         self.size_mode.currentTextChanged.connect(self._mode_changed)
         self.minimum_size.valueChanged.connect(lambda *_: self.changed.emit())
         self.maximum_size.valueChanged.connect(lambda *_: self.changed.emit())
-        self.image_view.currentTextChanged.connect(lambda *_: self.view_changed.emit())
+        self.stain_view.currentTextChanged.connect(lambda *_: self.view_changed.emit())
+        self.show_spots.toggled.connect(lambda *_: self.view_changed.emit())
+        self.show_boundary.toggled.connect(lambda *_: self.view_changed.emit())
         self.minimum_spot_volume.valueChanged.connect(lambda *_: self.volume_changed.emit())
+        self.primary_channel.currentIndexChanged.connect(lambda *_: self.channel_changed.emit())
+        self.secondary_channel.currentIndexChanged.connect(lambda *_: self.channel_changed.emit())
+        self.size_cutoffs.textChanged.connect(lambda *_: self.analysis_changed.emit())
+        self.envelope_cutoff.valueChanged.connect(lambda *_: self.analysis_changed.emit())
+        self.colocalization_cutoff.valueChanged.connect(lambda *_: self.analysis_changed.emit())
         self.refresh_state()
+
+    def set_secondary_view_available(self, available):
+        self.stain_view.setVisible(available)
+        self.stain_view_label.setVisible(available)
+        self.stain_view.setCurrentText('Both')
 
     def _toggle_advanced(self, expanded):
         self.advanced.setVisible(expanded)
@@ -168,20 +220,43 @@ class DetectionControls(QScrollArea):
     def size_limits(self):
         return SpotSizeLimits(min_volume_um3=self.minimum_spot_volume.value() or None)
 
-    def refresh_state(self, completed_search=None, has_results=False, busy=False,
+    def channel_settings(self):
+        primary = int(self.primary_channel.currentData())
+        secondary = self.secondary_channel.currentData()
+        secondary = None if secondary is None else int(secondary)
+        if primary == 2:
+            raise ValueError('Primary foci channel cannot also be the AF488 nucleus channel (2).')
+        if secondary is not None and secondary in (2, primary):
+            raise ValueError('Secondary foci channel must differ from the nucleus and primary channels.')
+        return primary, secondary
+
+    def spatial_settings(self):
+        return SpatialAnalysisSettings(
+            size_cutoffs_um3=parse_size_cutoffs(self.size_cutoffs.text()),
+            envelope_cutoff_um=self.envelope_cutoff.value() or None,
+            colocalization_cutoff_um=self.colocalization_cutoff.value() or None,
+        )
+
+    def refresh_state(self, completed_search=None, completed_channels=None,
+                      has_results=False, busy=False,
                       preview_loading=False, preview_open=False):
         try:
             selected = self.search_settings()
+            channels = self.channel_settings()
+            self.spatial_settings()
             error = ''
-        except ValueError:
+        except ValueError as exc:
             selected = None
-            error = 'Enter positive sizes, with minimum size no greater than maximum size.'
+            channels = None
+            error = str(exc)
         self.error.setText(error)
         self.error.setVisible(bool(error))
-        pending = (not error and has_results and completed_search is not None
-                   and selected != completed_search)
-        self.pending.setText('Search range changed. Run detection again to use it.'
-                             if pending else '')
+        pending = (not error and has_results and
+                   ((completed_search is not None and selected != completed_search) or
+                    (completed_channels is not None and channels != completed_channels)))
+        reason = ('Detection channels changed.' if completed_channels is not None
+                  and channels != completed_channels else 'Search range changed.')
+        self.pending.setText(f'{reason} Run detection again.' if pending else '')
         self.pending.setVisible(bool(pending))
         self.run_button.setEnabled(not error and not busy)
         self.export_widget.setEnabled(not error and has_results and not busy)

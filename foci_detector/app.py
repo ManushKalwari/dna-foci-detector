@@ -21,10 +21,14 @@ from src.controls import DetectionControls
 from src.spot_detector import run_detection
 from src.foci_measurement import focus_numbers_within_nuclei
 from src.spot_selection import (
-    SpotSearchSettings, apply_spot_selection, selection_warnings,
+    SpotSearchSettings, apply_spot_selection, apply_secondary_selection,
+    accepted_candidates, refresh_colocalization, selection_warnings,
+    candidate_analysis_record,
 )
+from src.spatial_analysis import size_bin_definitions
 from src.utils import (
-    save_counts_csv, save_focus_measurements_csv,
+    save_counts_csv, save_focus_measurements_csv, save_size_bin_counts_csv,
+    save_spatial_analysis_csv, save_colocalization_csv,
     SUPPORTED_IMAGE_EXTENSIONS, lazy_stack, image_voxel_size_um,
 )
 from src.memory import DetectionCancelled
@@ -70,7 +74,8 @@ class DetectionWorker(FunctionWorker):
 @segmentation_session()
 def run_batch_detection(file_paths, cancel_event,
                         voxel_size_overrides=None, segmentation_settings=None, spot_search_settings=None,
-                        spot_size_limits=None):
+                        spot_size_limits=None, channel_settings=(1, None),
+                        colocalization_cutoff_um=None):
     results = []
     failures = []
     voxel_size_overrides = voxel_size_overrides or {}
@@ -90,6 +95,9 @@ def run_batch_detection(file_paths, cancel_event,
                                    segmentation_settings=segmentation_settings,
                                    spot_search_settings=spot_search_settings,
                                    spot_size_limits=spot_size_limits,
+                                   spot_channel=channel_settings[0],
+                                   secondary_spot_channel=channel_settings[1],
+                                   colocalization_cutoff_um=colocalization_cutoff_um,
                                    voxel_size_override_um_zyx=voxel_size_overrides.get(
                                        str(Path(file_path).resolve())))
         except DetectionCancelled:
@@ -114,7 +122,7 @@ def _native_points(blobs, result):
     return (points + .5) * scale - .5
 
 
-def _candidate_features(candidates):
+def _candidate_features(candidates, settings=None, matched_ids=()):
     names = ('focus_id', 'nucleus_id', 'watershed_volume_um3',
              'watershed_equivalent_diameter_um', 'gaussian_fwhm_z_um',
              'gaussian_fwhm_y_um', 'gaussian_fwhm_x_um', 'gaussian_halfmax_volume_um3',
@@ -123,6 +131,15 @@ def _candidate_features(candidates):
     features['candidate_id'] = [c.focus_id for c in candidates]
     features['focus_id'] = list(focus_numbers_within_nuclei(c.nucleus_id for c in candidates))
     features['typical_xy_width_um'] = [c.width_um for c in candidates]
+    if settings is not None:
+        matched_ids = set(matched_ids)
+        records = [candidate_analysis_record(
+            candidate, settings.size_cutoffs_um3, settings.envelope_cutoff_um)
+            for candidate in candidates]
+        for name in ('size_bin', 'nuclear_envelope_distance_um', 'near_nuclear_envelope'):
+            features[name] = [record.get(name) for record in records]
+        features['colocalized'] = [candidate.focus_id in matched_ids
+                                   for candidate in candidates]
     return features
 
 
@@ -134,8 +151,13 @@ def current_search_settings():
     return controls.search_settings()
 
 
+def current_spatial_settings():
+    return controls.spatial_settings()
+
+
 def refresh_controls():
-    return controls.refresh_state(state.get('completed_search'), bool(state.get('results')),
+    return controls.refresh_state(state.get('completed_search'), state.get('completed_channels'),
+                                  bool(state.get('results')),
                                   state.get('busy', False),
                                   preview_loading=state.get('preview_worker') is not None,
                                   preview_open=state.get('preview_viewer') is not None)
@@ -162,6 +184,32 @@ def update_selection_report():
                      f'{statuses.count("volume_unavailable")} without valid volume.')
         lines.append('  ' + ', '.join(f'nucleus {i}: {count} spots'
                                      for i, count in result.nucleus_counts.items()))
+        settings = current_spatial_settings()
+        accepted = accepted_candidates(result)
+        for nucleus_id in sorted(result.nucleus_counts):
+            nucleus_candidates = [candidate for candidate in result.spot_candidates
+                                  if candidate.nucleus_id == nucleus_id]
+            bin_parts = []
+            for _, lower, upper, label in size_bin_definitions(settings.size_cutoffs_um3):
+                count = 0
+                for candidate in nucleus_candidates:
+                    volume = candidate.measurement.get('watershed_volume_um3')
+                    if volume is None or not np.isfinite(volume) or volume <= 0:
+                        continue
+                    if (lower is None or volume > lower) and (upper is None or volume <= upper):
+                        count += 1
+                bin_parts.append(f'{label}: {count}')
+            lines.append(f'  nucleus {nucleus_id} size bins: ' + '; '.join(bin_parts))
+        envelope_near = sum(
+            candidate_analysis_record(candidate, settings.size_cutoffs_um3,
+                                      settings.envelope_cutoff_um)['near_nuclear_envelope'] is True
+            for candidate in accepted)
+        lines.append(f'  near nuclear envelope: {envelope_near}')
+        if getattr(result, 'secondary_spot_channel', None) is not None:
+            secondary = accepted_candidates(result, secondary=True)
+            lines.append(f'  channel {result.secondary_spot_channel}: {len(secondary)} counted; '
+                         f'{len(getattr(result, "colocalization_matches", None) or [])} '
+                         'one-to-one colocalized pairs')
         searched = result.spot_search_diagnostics.get('searched_width_um')
         if searched and searched[0] is not None:
             lines.append(f'  Completed approximate search: {searched[0]:.3g} to {searched[1]:.3g} µm')
@@ -175,15 +223,23 @@ def update_selection_report():
 
 
 def update_spot_selection(*_):
+    refresh_controls()
     try:
         limits = current_size_limits()
     except ValueError:
         refresh_controls()
         return
     results = state.get('results', [])
+    try:
+        spatial = current_spatial_settings()
+    except ValueError:
+        refresh_controls()
+        return
     for result in results:
         if getattr(result, 'spot_candidates', None) is not None:
             apply_spot_selection(result, limits)
+            apply_secondary_selection(result, limits)
+            refresh_colocalization(result, spatial.colocalization_cutoff_um)
     if not results:
         return
     result = results[-1]
@@ -196,7 +252,16 @@ def update_spot_selection(*_):
         layer = state.get(key)
         if layer is not None:
             layer.data = _native_points([c.blob for c in selected], result)
-            layer.features = _candidate_features(selected)
+            matched = {match['primary_candidate_id'] for match in
+                       (getattr(result, 'colocalization_matches', None) or [])}
+            layer.features = _candidate_features(selected, spatial, matched)
+    secondary_layer = state.get('secondary_layer')
+    if secondary_layer is not None:
+        secondary = accepted_candidates(result, secondary=True)
+        secondary_layer.data = _native_points([candidate.blob for candidate in secondary], result)
+        matched = {match['secondary_candidate_id'] for match in
+                   (getattr(result, 'colocalization_matches', None) or [])}
+        secondary_layer.features = _candidate_features(secondary, spatial, matched)
     accepted = len(result.blobs_filtered)
     controls.counts.setText(f'{result.file_stem}: {accepted} counted / {len(candidates)} detected.')
     viewer.text_overlay.text = (f'{result.file_stem}: {accepted} counted / {len(candidates)} detected across Z\n'
@@ -207,11 +272,15 @@ def update_spot_selection(*_):
 
 
 def update_display_view(*_):
-    processed = controls.image_view.currentText() == 'Processed'
-    for layer in state.get('raw_layers', []):
-        layer.visible = not processed
-    for layer in state.get('processed_layers', []):
-        layer.visible = processed
+    selection = controls.stain_view.currentText()
+    for role, image, spots in state.get('stain_layers', []):
+        visible = selection in ('Both', role)
+        if image is not None:
+            image.visible = visible
+        spots.visible = visible and controls.show_spots.isChecked()
+    boundary = state.get('boundary_layer')
+    if boundary is not None:
+        boundary.visible = controls.show_boundary.isChecked()
 
 
 @thread_worker(ignore_errors=True, worker_class=DetectionWorker)
@@ -348,45 +417,42 @@ def show_results(results):
     # Clear old layers before releasing their disk mappings.
     viewer.layers.clear()
     state['results'] = results
-    state['raw_layers'], state['processed_layers'] = [], []
     last = results[-1]
-    channel_names = ['DNA', 'Foci', 'AF488', 'Ch4']
-    colormaps = ['gray', 'magenta', 'green', 'yellow']
-    for c in range(last.img.shape[1]):
-        layer = viewer.add_image(
-            lazy_stack(last.img[:, c], last._workspace),
-            name='Raw ' + (channel_names[c] if c < len(channel_names) else f'Channel {c}'),
-            colormap=colormaps[c] if c < len(colormaps) else 'gray',
-            rendering='mip', contrast_limits=last.contrast_limits[c], visible=False,
-            blending='additive',
-        )
-        state['raw_layers'].append(layer)
     scale = np.asarray(getattr(last, 'processing_scale_zyx', (1, 1, 1)), dtype=float)
-    # Apply the same block-center transform to images, labels and focus coordinates.
     trim = getattr(last, 'trimmed_z_planes', 0)
     translate = (scale - 1) / 2 + np.array([trim, 0, 0]) * scale
-    for attr, name, color, limits in (
-        ('processed_nuclei', 'Processed nuclei', 'green', (0., 1.)),
-        ('processed_foci', 'Processed foci', 'magenta', getattr(last, 'processed_foci_limits', (0., 1.))),
-    ):
-        stack = getattr(last, attr, None)
-        if stack is not None:
-            layer = viewer.add_image(lazy_stack(stack, last._workspace), name=name,
-                                     colormap=color, contrast_limits=limits, rendering='mip',
-                                     scale=tuple(scale), translate=tuple(translate), blending='additive')
-            state['processed_layers'].append(layer)
-    viewer.add_labels(lazy_stack(last.roi_labels_3d, last._workspace),
-                      name=f'Accepted nuclei ({last.nucleus_count})', opacity=.12, visible=False,
-                      scale=tuple(scale), translate=tuple(translate))
+    transform = dict(scale=tuple(scale), translate=tuple(translate))
+    state['boundary_layer'] = viewer.add_labels(
+        lazy_stack(last.roi_labels_3d, last._workspace),
+        name='Nuclear boundary', opacity=.6, **transform)
+    state['boundary_layer'].contour = 1
+    state['stain_layers'] = []
     state.pop('uncertain_layer', None)
-    for key, name, color in (('accepted_layer', 'Detected Spots', 'red'),):
-        state[key] = viewer.add_points(
-            np.empty((0, 3)), name=name, size=10, face_color=color,
+    state.pop('secondary_layer', None)
+    secondary = getattr(last, 'secondary_spot_channel', None)
+    for role, channel, attr, key, color in (
+        ('Primary', getattr(last, 'spot_channel', 1), 'processed_foci', 'accepted_layer', 'magenta'),
+        ('Secondary', secondary, 'processed_secondary_foci', 'secondary_layer', 'cyan'),
+    ):
+        if channel is None:
+            continue
+        name = f'Channel {channel}'
+        stack = getattr(last, attr, None)
+        image = None
+        if stack is not None:
+            image = viewer.add_image(
+                lazy_stack(stack, last._workspace), name=name, colormap=color,
+                contrast_limits=(0., 1.), rendering='mip', blending='additive', **transform)
+        spots = viewer.add_points(
+            np.empty((0, 3)), name=f'{name} spots', size=10, face_color=color,
             border_color='white', border_width=.1, canvas_size_limits=(10, 30),
-            out_of_slice_display=False, ndim=3, visible=key == 'accepted_layer',
+            out_of_slice_display=False, ndim=3,
             features={'focus_id': np.empty(0, dtype=int)},
             text={'string': '   {focus_id:.0f}', 'color': 'white', 'size': 12,
                   'anchor': 'upper_left', 'scaling': False, 'visible': True})
+        state[key] = spots
+        state['stain_layers'].append((role, image, spots))
+    controls.set_secondary_view_available(secondary is not None)
     if getattr(last, 'spot_candidates', None) is not None:
         update_spot_selection()
     else:
@@ -403,9 +469,6 @@ def show_results(results):
                 'focus_id': np.arange(1, len(last.blobs_filtered) + 1, dtype=int)}
         viewer.text_overlay.text = f'{last.file_stem}: {len(last.blobs_filtered)} spots across all Z slices'
     update_display_view()
-    if not state['processed_layers']:
-        for layer in state['raw_layers']:
-            layer.visible = True
     points = state['accepted_layer'].data
     if len(points):
         slices, counts = np.unique(points[:, 0], return_counts=True)
@@ -488,6 +551,8 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
                   else spot_search_settings or current_search_settings())
         segmentation_settings = dict(segmentation_settings or controls.segmentation_settings())
         segmentation_settings["backend"] = "cellpose"
+        channels = controls.channel_settings()
+        spatial = current_spatial_settings()
     except ValueError as error:
         show_error(str(error))
         return
@@ -506,6 +571,8 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
                                  segmentation_settings=segmentation_settings,
                                  spot_search_settings=search,
                                  spot_size_limits=current_size_limits(),
+                                 channel_settings=channels,
+                                 colocalization_cutoff_um=spatial.colocalization_cutoff_um,
                                  voxel_size_overrides=voxel_size_overrides)
     state["worker"] = worker
 
@@ -516,14 +583,19 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
             state['failures'] = outcome.failures
             if outcome.results:
                 state['completed_search'] = search
+                state['completed_channels'] = channels
                 show_results(outcome.results)
             else:
                 viewer.layers.clear()
-                state['raw_layers'], state['processed_layers'] = [], []
+                state.pop('stain_layers', None)
+                state.pop('boundary_layer', None)
+                state.pop('secondary_layer', None)
+                controls.set_secondary_view_available(False)
                 state.pop('accepted_layer', None)
                 state.pop('uncertain_layer', None)
                 state.pop('results', None)
                 state.pop('completed_search', None)
+                state.pop('completed_channels', None)
                 controls.counts.setText('No images processed successfully.')
                 viewer.text_overlay.text = 'No images processed successfully. See Batch report.'
             summary = (f"Batch complete: {len(outcome.results)}/{len(paths)} images processed; "
@@ -617,7 +689,11 @@ def export_csv():
         update_spot_selection()
         counts_path = save_counts_csv(state["results"])
         measurements_path = save_focus_measurements_csv(state["results"])
-        viewer.status = "Count and focus-measurement CSV files saved"
+        spatial = current_spatial_settings()
+        analysis_paths = [save_size_bin_counts_csv(state['results'], spatial),
+                          save_spatial_analysis_csv(state['results'], spatial),
+                          save_colocalization_csv(state['results'])]
+        viewer.status = "Detection and spatial analysis CSV files saved"
         detected = counted = 0
         for result in state['results']:
             selection = getattr(result, 'spot_selection', None)
@@ -629,7 +705,8 @@ def export_csv():
                 count = len(result.blobs_filtered)
                 detected += count
                 counted += count
-        message = (f"CSV files saved at:\n{counts_path}\n{measurements_path}\n"
+        path_list = '\n'.join([counts_path, measurements_path, *analysis_paths])
+        message = (f"CSV files saved at:\n{path_list}\n"
                    f"Count CSV: {counted} spots after volume filtering.\n"
                    f"Measurement CSV: the same {counted} spots shown in the viewer.")
         if detected and not counted:
@@ -669,6 +746,8 @@ qt_window.dropEvent = dropEvent
 controls = DetectionControls(detect_spots.native, export_csv.native)
 controls.changed.connect(spot_controls_changed)
 controls.volume_changed.connect(update_spot_selection)
+controls.analysis_changed.connect(update_spot_selection)
+controls.channel_changed.connect(spot_controls_changed)
 controls.view_changed.connect(update_display_view)
 controls.preview_button.clicked.connect(toggle_3d_preview)
 controls.run_button.clicked.connect(lambda: start_detection(detect_spots.file_path.value))

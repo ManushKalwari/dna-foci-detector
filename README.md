@@ -11,7 +11,7 @@ fluorescent foci in 3D CZI and LSM microscopy images.
 - Native-resolution 3D watershed measurements
 - Physical dimensions from image metadata
 - Manual voxel-size prompt when metadata is unavailable
-- Raw, processed, and calibrated 3D review views
+- Cleaned stain views with spot and nuclear boundary overlays, plus a calibrated 3D preview
 - Per-nucleus counts and per-focus CSV output
 
 Source images are never modified.
@@ -73,11 +73,29 @@ The measurement file contains:
 | `width_y_um` | Watershed extent along Y |
 | `depth_z_um` | Watershed extent along Z |
 | `volume_um3` | Calibrated watershed volume |
-| `selection_status` | Spot selection result |
-| `watershed_status` | `ok`, `review`, or `failed` |
 
-Missing measurements remain blank. Review the nuclear masks, Batch report, and
-any watershed result marked `review` or `failed` before analysis.
+Missing measurements remain blank. Review the nuclear masks and Batch report
+before analysis.
+
+### Size bins and spatial analysis
+
+Enter comma-separated increasing watershed-volume cutoffs in µm³. For example,
+`0.05, 0.10` creates bins ≤0.05, (0.05, 0.10], and >0.10. The bin counts use
+all detected candidates with measured volumes. The minimum-volume control
+still governs the regular count, focus measurements, and spatial results.
+
+Envelope proximity measures the 3D distance from a focus center to its
+segmented nuclear boundary on the processing grid. Missing distances are left blank.
+
+To compare stains, select a secondary foci channel and rerun detection.
+Confirm the channel indices against the acquisition. Both channels share
+the same detection settings. Colocalization pairs spots one-to-one within
+each nucleus at or below the 3D center-distance cutoff. The channels are
+assumed to be registered.
+
+Export also writes `foci_size_bin_counts_all_images.csv`,
+`focus_spatial_analysis_all_images.csv`, and
+`focus_colocalization_all_images.csv`.
 
 ## Tests
 

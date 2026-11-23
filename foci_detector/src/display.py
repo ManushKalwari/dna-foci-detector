@@ -55,6 +55,14 @@ def prepare_display_channels(nuclear_stack, foci_stack, spacing_um_zyx):
         raise ValueError('Display preparation requires positive calibrated voxel sizes.')
     report('Denoising nuclear display')
     nuclei = filter_volume(nuclear_stack, 'gaussian', sigma=tuple(.15 / spacing))
+    return _map_display_in_place(nuclei), prepare_foci_display(foci_stack, spacing)
+
+
+def prepare_foci_display(foci_stack, spacing_um_zyx):
+    """Clean a stain for display using the same physical scales for every channel."""
+    spacing = np.asarray(spacing_um_zyx, dtype=float)
+    if spacing.shape != (3,) or np.any(spacing <= 0) or not np.all(np.isfinite(spacing)):
+        raise ValueError('Display preparation requires positive calibrated voxel sizes.')
     report('Preparing foci display without highlight clipping')
     foci = allocate(foci_stack.shape)
     for z in range(foci_stack.shape[0]):
@@ -67,4 +75,4 @@ def prepare_display_channels(nuclear_stack, foci_stack, spacing_um_zyx):
         np.maximum(smooth, 0., out=smooth)
         foci[z] = smooth
     report('Applying display intensity curves')
-    return _map_display_in_place(nuclei), _map_display_in_place(foci)
+    return _map_display_in_place(foci)

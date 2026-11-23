@@ -319,6 +319,22 @@ def extract_channels(
     return roi_stack, spot_stack
 
 
+def extract_channel(img, channel: int, downsample_factors=(1, 1, 1), reducer='max'):
+    """Read one Z/Y/X channel into the active disk workspace."""
+    if channel < 0 or channel >= img.shape[1]:
+        raise ValueError(f'Channel index {channel} is out of range for image shape {img.shape}.')
+    source = downsample_channel(img[:, channel], downsample_factors, reducer)
+    stack = allocate(source.shape, img.dtype)
+    for z in range(source.shape[0]):
+        action = 'Reading/downsampling' if downsample_factors != (1, 1, 1) else 'Reading'
+        report(f'{action} channel {channel}: slice {z + 1}/{source.shape[0]}')
+        plane = source[z]
+        if hasattr(plane, 'compute'):
+            plane = plane.compute(scheduler='synchronous')
+        stack[z] = plane
+    return stack
+
+
 
 
 
@@ -362,7 +378,8 @@ def save_counts_csv(results, output_dir: str | None = None) -> str:
 
     csv_path = out_dir / "spot_counts_all_images.csv"
 
-    df.to_csv(csv_path, index=False)
+    # The UTF-8 signature lets Excel recognize Unicode when opening a CSV directly.
+    df.to_csv(csv_path, index=False, encoding='utf-8-sig')
 
     return str(csv_path)
 
@@ -388,5 +405,122 @@ def save_focus_measurements_csv(results, output_dir: str | None = None) -> str:
                 rows.append(row)
     frame = pd.DataFrame(rows, columns=FOCUS_MEASUREMENT_CSV_COLUMNS)
     csv_path = out_dir / 'focus_measurements_all_images.csv'
-    frame.to_csv(csv_path, index=False)
+    frame.to_csv(csv_path, index=False, encoding='utf-8-sig')
     return str(csv_path)
+
+
+def _analysis_output_dir(results, output_dir):
+    if not results:
+        raise ValueError('No detection results to save.')
+    directory = Path(output_dir) if output_dir is not None else Path(results[0].file_path).parent
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _display_focus_numbers(candidates):
+    numbers = focus_numbers_within_nuclei(candidate.nucleus_id for candidate in candidates)
+    return {candidate.focus_id: number for candidate, number in zip(candidates, numbers)}
+
+
+def save_size_bin_counts_csv(results, spatial_settings, output_dir=None):
+    """Save per-nucleus, per-channel counts for every requested watershed-volume bin."""
+    from src.spatial_analysis import size_bin, size_bin_definitions
+    rows = []
+    definitions = size_bin_definitions(spatial_settings.size_cutoffs_um3)
+    for result in results:
+        channels = [(getattr(result, 'spot_channel', 1),
+                     getattr(result, 'spot_candidates', None) or ())]
+        if getattr(result, 'secondary_spot_channel', None) is not None:
+            channels.append((result.secondary_spot_channel,
+                             result.secondary_spot_candidates or ()))
+        nucleus_ids = sorted(result.nucleus_counts)
+        for channel, candidates in channels:
+            for nucleus_id in nucleus_ids:
+                counts = {index: 0 for index, *_ in definitions}
+                for candidate in candidates:
+                    if candidate.nucleus_id != nucleus_id:
+                        continue
+                    index, _ = size_bin(candidate.measurement.get('watershed_volume_um3'),
+                                        spatial_settings.size_cutoffs_um3)
+                    if index is not None:
+                        counts[index] += 1
+                for index, lower, upper, label in definitions:
+                    rows.append(dict(source_image=Path(result.file_path).name,
+                                     foci_channel=channel, nucleus_id=nucleus_id,
+                                     size_bin=label, lower_exclusive_um3=lower,
+                                     upper_inclusive_um3=upper, focus_count=counts[index]))
+    columns = ['source_image', 'foci_channel', 'nucleus_id', 'size_bin',
+               'lower_exclusive_um3', 'upper_inclusive_um3', 'focus_count']
+    path = _analysis_output_dir(results, output_dir) / 'foci_size_bin_counts_all_images.csv'
+    pd.DataFrame(rows, columns=columns).to_csv(path, index=False, encoding='utf-8-sig')
+    return str(path)
+
+
+def save_spatial_analysis_csv(results, spatial_settings, output_dir=None):
+    """Save focus-level size class and nuclear-envelope proximity."""
+    from src.spot_selection import accepted_candidates, candidate_analysis_record
+    rows = []
+    for result in results:
+        match_by_primary = {match['primary_candidate_id']: match for match in
+                            (getattr(result, 'colocalization_matches', None) or [])}
+        match_by_secondary = {match['secondary_candidate_id']: match for match in
+                              (getattr(result, 'colocalization_matches', None) or [])}
+        groups = [(getattr(result, 'spot_channel', 1), accepted_candidates(result), match_by_primary, False)]
+        if getattr(result, 'secondary_spot_channel', None) is not None:
+            groups.append((result.secondary_spot_channel,
+                           accepted_candidates(result, secondary=True),
+                           match_by_secondary, True))
+        for channel, candidates, match_map, secondary in groups:
+            numbers = _display_focus_numbers(candidates)
+            for candidate in candidates:
+                record = candidate_analysis_record(
+                    candidate, spatial_settings.size_cutoffs_um3,
+                    spatial_settings.envelope_cutoff_um)
+                match = match_map.get(candidate.focus_id)
+                partner = None
+                if match is not None:
+                    partner = (match['primary_candidate_id'] if secondary
+                               else match['secondary_candidate_id'])
+                rows.append(dict(
+                    source_image=Path(result.file_path).name,
+                    foci_channel=channel,
+                    focus_id=numbers[candidate.focus_id],
+                    candidate_id=candidate.focus_id,
+                    nucleus_id=candidate.nucleus_id,
+                    volume_um3=record.get('watershed_volume_um3'),
+                    size_bin=record['size_bin'],
+                    nuclear_envelope_distance_um=record.get('nuclear_envelope_distance_um'),
+                    envelope_cutoff_um=spatial_settings.envelope_cutoff_um,
+                    near_nuclear_envelope=record['near_nuclear_envelope'],
+                    colocalized=(match is not None if spatial_settings.colocalization_cutoff_um
+                                 is not None and getattr(result, 'secondary_spot_channel', None)
+                                 is not None else None),
+                    partner_candidate_id=partner,
+                    colocalization_distance_um=(match['distance_um'] if match else None),
+                ))
+    columns = ['source_image', 'foci_channel', 'focus_id', 'candidate_id', 'nucleus_id',
+               'volume_um3', 'size_bin', 'nuclear_envelope_distance_um', 'envelope_cutoff_um',
+               'near_nuclear_envelope', 'colocalized', 'partner_candidate_id',
+               'colocalization_distance_um']
+    path = _analysis_output_dir(results, output_dir) / 'focus_spatial_analysis_all_images.csv'
+    pd.DataFrame(rows, columns=columns).to_csv(path, index=False, encoding='utf-8-sig')
+    return str(path)
+
+
+def save_colocalization_csv(results, output_dir=None):
+    rows = []
+    for result in results:
+        for match in getattr(result, 'colocalization_matches', None) or []:
+            rows.append(dict(source_image=Path(result.file_path).name,
+                             nucleus_id=match['nucleus_id'],
+                             primary_channel=result.spot_channel,
+                             primary_candidate_id=match['primary_candidate_id'],
+                             secondary_channel=result.secondary_spot_channel,
+                             secondary_candidate_id=match['secondary_candidate_id'],
+                             distance_um=match['distance_um'],
+                             cutoff_um=result.colocalization_cutoff_um))
+    columns = ['source_image', 'nucleus_id', 'primary_channel', 'primary_candidate_id',
+               'secondary_channel', 'secondary_candidate_id', 'distance_um', 'cutoff_um']
+    path = _analysis_output_dir(results, output_dir) / 'focus_colocalization_all_images.csv'
+    pd.DataFrame(rows, columns=columns).to_csv(path, index=False, encoding='utf-8-sig')
+    return str(path)
