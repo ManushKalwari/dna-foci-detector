@@ -11,7 +11,7 @@ from magicgui import magicgui
 from napari.qt import get_qapp
 from napari.qt.threading import thread_worker, FunctionWorker
 from napari.utils.notifications import show_info, show_error, show_warning
-from qtpy.QtCore import QObject, Signal, QTimer
+from qtpy.QtCore import QObject, QSignalBlocker, Signal, QTimer
 from qtpy.QtWidgets import (
     QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QLabel,
     QVBoxLayout, QTextEdit, QWidget, QPushButton,
@@ -29,9 +29,10 @@ from src.spatial_analysis import size_bin_definitions
 from src.utils import (
     save_counts_csv, save_focus_measurements_csv, save_size_bin_counts_csv,
     save_spatial_analysis_csv, save_colocalization_csv,
-    SUPPORTED_IMAGE_EXTENSIONS, lazy_stack, image_voxel_size_um,
+    SUPPORTED_IMAGE_EXTENSIONS, lazy_stack, image_voxel_size_um, open_image,
+    image_channel_labels,
 )
-from src.memory import DetectionCancelled
+from src.memory import DetectionCancelled, ImageWorkspace, check_cancelled, using_workspace
 from src.cellpose_backend import segmentation_session
 from src.preview import prepare_3d_preview
 
@@ -54,6 +55,15 @@ class BatchOutcome:
     failures: list
 
 
+@dataclass
+class ChannelPreview:
+    path: Path
+    image: object
+    labels: tuple
+    limits: tuple
+    workspace: ImageWorkspace
+
+
 def mask_needs_review(result):
     diagnostics = getattr(result, 'segmentation_diagnostics', None) or {}
     return bool(diagnostics.get('mask_review_required') or diagnostics.get('diameter_clamped_for_memory'))
@@ -74,7 +84,7 @@ class DetectionWorker(FunctionWorker):
 @segmentation_session()
 def run_batch_detection(file_paths, cancel_event,
                         voxel_size_overrides=None, segmentation_settings=None, spot_search_settings=None,
-                        spot_size_limits=None, channel_settings=(1, None),
+                        spot_size_limits=None, channel_settings=None,
                         colocalization_cutoff_um=None):
     results = []
     failures = []
@@ -89,14 +99,17 @@ def run_batch_detection(file_paths, cancel_event,
                 f"File {i + 1}/{len(file_paths)} ({Path(file_path).name}): {message}")
         try:
             progress('Starting detection')
+            nuclear, primary, secondary = (
+                channel_settings[Path(file_path).resolve()] if channel_settings is not None
+                else (2, 1, None))
             result = run_detection(str(file_path), progress_callback=progress,
                                    cancel_event=cancel_event,
                                    smart_downsample=True,
                                    segmentation_settings=segmentation_settings,
                                    spot_search_settings=spot_search_settings,
                                    spot_size_limits=spot_size_limits,
-                                   spot_channel=channel_settings[0],
-                                   secondary_spot_channel=channel_settings[1],
+                                   roi_channel=nuclear, spot_channel=primary,
+                                   secondary_spot_channel=secondary,
                                    colocalization_cutoff_um=colocalization_cutoff_um,
                                    voxel_size_override_um_zyx=voxel_size_overrides.get(
                                        str(Path(file_path).resolve())))
@@ -156,14 +169,39 @@ def current_spatial_settings():
 
 
 def refresh_controls():
-    return controls.refresh_state(state.get('completed_search'), state.get('completed_channels'),
+    previews = state.get('channel_previews', ())
+    roles = state.get('channel_roles', {})
+    channel_error = ''
+    if not state.get('busy'):
+        for preview in previews:
+            nuclear, primary, secondary = roles[preview.path]
+            if nuclear is None or primary is None:
+                channel_error = f'Choose nuclear and primary foci channels for {preview.path.name}.'
+                break
+            if nuclear == primary or secondary in (nuclear, primary):
+                channel_error = f'Choose distinct channels for {preview.path.name}.'
+                break
+    changed = ('completed_channels' in state and roles != state['completed_channels'])
+    valid = controls.refresh_state(state.get('completed_search'), state.get('completed_channels'),
                                   bool(state.get('results')),
                                   state.get('busy', False),
                                   preview_loading=state.get('preview_worker') is not None,
-                                  preview_open=state.get('preview_viewer') is not None)
+                                  preview_open=state.get('preview_viewer') is not None,
+                                  channel_error=channel_error, has_inputs=bool(previews),
+                                  channels_changed=changed)
+    if state.get('showing_channel_preview'):
+        controls.preview_button.setEnabled(False)
+    return valid
 
 
 def spot_controls_changed(*_):
+    refresh_controls()
+
+
+def channel_roles_changed(*_):
+    path = controls.preview_file.currentData()
+    if path in state.get('channel_roles', {}):
+        state['channel_roles'][path] = controls.channel_settings()
     refresh_controls()
 
 
@@ -413,6 +451,7 @@ def toggle_3d_preview():
 
 
 def show_results(results):
+    state['showing_channel_preview'] = False
     close_3d_preview()
     # Clear old layers before releasing their disk mappings.
     viewer.layers.clear()
@@ -551,7 +590,8 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
                   else spot_search_settings or current_search_settings())
         segmentation_settings = dict(segmentation_settings or controls.segmentation_settings())
         segmentation_settings["backend"] = "cellpose"
-        channels = controls.channel_settings()
+        channels = state.get('channel_roles')
+        channels = dict(channels) if channels else None
         spatial = current_spatial_settings()
     except ValueError as error:
         show_error(str(error))
@@ -598,6 +638,8 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
                 state.pop('completed_channels', None)
                 controls.counts.setText('No images processed successfully.')
                 viewer.text_overlay.text = 'No images processed successfully. See Batch report.'
+                if state.get('channel_previews'):
+                    show_channel_preview()
             summary = (f"Batch complete: {len(outcome.results)}/{len(paths)} images processed; "
                        f"{len(outcome.failures)} skipped.")
             reviews = [result for result in outcome.results
@@ -665,9 +707,115 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
     worker.start()
 
 
+@thread_worker(ignore_errors=True, worker_class=DetectionWorker)
+def load_channel_previews(paths, cancel_event):
+    previews, failures = [], []
+    for path in paths:
+        workspace = ImageWorkspace()
+        workspace.cancel_event = cancel_event
+        try:
+            with using_workspace(workspace):
+                check_cancelled()
+                image = open_image(path)
+                labels = image_channel_labels(path, image.shape[1])
+                limits = []
+                stride = max(1, max(image.shape[-2:]) // 256)
+                for channel in range(image.shape[1]):
+                    check_cancelled()
+                    plane = image[image.shape[0] // 2, channel, ::stride, ::stride]
+                    if hasattr(plane, 'compute'):
+                        plane = plane.compute(scheduler='synchronous')
+                    values = np.asarray(plane)
+                    values = values[np.isfinite(values)]
+                    low, high = np.percentile(values, (1, 99.8)) if values.size else (0., 1.)
+                    limits.append((float(low), float(high if high > low else low + 1)))
+            previews.append(ChannelPreview(path, image, labels, tuple(limits), workspace))
+        except DetectionCancelled:
+            workspace.close()
+            return [], []
+        except Exception as error:
+            workspace.close()
+            failures.append(f'{path.name}: {error}')
+    return previews, failures
+
+
+def show_channel_preview(*_):
+    index = controls.preview_file.currentIndex()
+    previews = state.get('channel_previews', ())
+    if not 0 <= index < len(previews):
+        return
+    preview = previews[index]
+    state['showing_channel_preview'] = True
+    close_3d_preview()
+    viewer.layers.clear()
+    for key in ('stain_layers', 'boundary_layer', 'accepted_layer', 'secondary_layer'):
+        state.pop(key, None)
+    controls.set_secondary_view_available(False)
+    controls.set_channels(preview.labels, state['channel_roles'][preview.path])
+    for channel, label in enumerate(preview.labels):
+        viewer.add_image(lazy_stack(preview.image[:, channel], preview.workspace),
+                         name=label, colormap='gray', visible=channel == 0,
+                         contrast_limits=preview.limits[channel])
+    viewer.dims.set_point(0, preview.image.shape[0] // 2)
+    viewer.text_overlay.text = f'Channel preview: {preview.path.name}'
+    viewer.status = 'Toggle layers to inspect channels, then assign their roles.'
+    refresh_controls()
+
+
+def open_channel_previews(paths):
+    if state.get('busy'):
+        return
+    paths = list(dict.fromkeys(Path(path).resolve() for path in paths))
+    if not paths:
+        return
+    event = Event()
+    worker = load_channel_previews(paths, cancel_event=event)
+    state.update(busy=True, channel_worker=worker)
+    detect_spots.enabled = False
+    viewer.status = 'Opening channel previews…'
+    refresh_controls()
+
+    def loaded(outcome):
+        if event.is_set():
+            return
+        previews, failures = outcome
+        if previews:
+            close_3d_preview()
+            viewer.layers.clear()
+            for key in ('results', 'completed_channels', 'completed_search', 'batch_report_base'):
+                state.pop(key, None)
+            state['channel_previews'] = previews
+            state['channel_roles'] = {preview.path: (None, None, None) for preview in previews}
+            with QSignalBlocker(controls.preview_file):
+                controls.preview_file.clear()
+                for preview in previews:
+                    controls.preview_file.addItem(str(preview.path), preview.path)
+            controls.preview_file.setVisible(len(previews) > 1)
+            controls.counts.setText('Run detection to count foci.')
+            show_channel_preview()
+        if failures:
+            message = '\n'.join(failures)
+            batch_report.setPlainText(message)
+            show_warning(message)
+        elif previews:
+            batch_report.clear()
+
+    def finished():
+        state.pop('channel_worker', None)
+        state['busy'] = False
+        if not event.is_set():
+            detect_spots.enabled = True
+            refresh_controls()
+
+    worker.returned.connect(loaded)
+    worker.errored.connect(lambda error: show_error(f'Could not open previews: {error}'))
+    worker.finished.connect(finished)
+    worker.start()
+
+
 @magicgui(file_path={"label": "LSM/CZI Files", "mode": "rm"}, call_button=False)
 def detect_spots(file_path: Sequence[Path]):
-    start_detection(file_path)
+    open_channel_previews(file_path)
 
 
 def handle_file_drop(viewer, paths):
@@ -675,7 +823,7 @@ def handle_file_drop(viewer, paths):
     if not images:
         show_info("No LSM or CZI files detected.")
         return
-    start_detection(images)
+    open_channel_previews(images)
 
 
 @magicgui(call_button="Export CSV")
@@ -732,7 +880,7 @@ def update_status(message):
 
 progress_signals.status.connect(update_status)
 viewer.text_overlay.visible = True
-viewer.text_overlay.text = "Drop .lsm or .czi files here or use Run Detection"
+viewer.text_overlay.text = "Choose or drop .lsm or .czi files to preview channels"
 qt_window = viewer.window._qt_window
 qt_window.setAcceptDrops(True)
 
@@ -747,10 +895,14 @@ controls = DetectionControls(detect_spots.native, export_csv.native)
 controls.changed.connect(spot_controls_changed)
 controls.volume_changed.connect(update_spot_selection)
 controls.analysis_changed.connect(update_spot_selection)
-controls.channel_changed.connect(spot_controls_changed)
+controls.channel_changed.connect(channel_roles_changed)
 controls.view_changed.connect(update_display_view)
 controls.preview_button.clicked.connect(toggle_3d_preview)
-controls.run_button.clicked.connect(lambda: start_detection(detect_spots.file_path.value))
+detect_spots.file_path.changed.connect(detect_spots)
+controls.preview_file.currentIndexChanged.connect(show_channel_preview)
+controls.review_channels.clicked.connect(show_channel_preview)
+controls.run_button.clicked.connect(lambda: start_detection(
+    [preview.path for preview in state.get('channel_previews', ())]))
 viewer.window.add_dock_widget(controls, name='Detection', area='right')
 batch_report = QTextEdit()
 batch_report.setReadOnly(True)
@@ -760,6 +912,9 @@ viewer.window.add_dock_widget(batch_report, name='Batch report', area='bottom')
 
 def request_stop():
     close_3d_preview()
+    channel_worker = state.get('channel_worker')
+    if channel_worker is not None:
+        channel_worker.quit()
     event = state.get('cancel_event')
     if event is not None:
         event.set()

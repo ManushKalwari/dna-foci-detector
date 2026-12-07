@@ -50,6 +50,50 @@ def _read_czi_plane(file_path, z, channel):
         return _as_zcyx(pixels, axes, file_path)[0, 0]
 
 
+def image_channel_labels(file_path, channel_count):
+    """Use acquisition names when their channel mapping is unambiguous."""
+    names = {}
+    try:
+        if Path(file_path).suffix.lower() == '.czi':
+            with open(file_path, 'rb') as stream:
+                metadata = CziFile(stream).meta
+            if isinstance(metadata, (str, bytes)):
+                metadata = ET.fromstring(metadata)
+            for group in metadata.iter():
+                if group.tag.rsplit('}', 1)[-1] != 'Channels':
+                    continue
+                channels = [node for node in group if node.tag.rsplit('}', 1)[-1] == 'Channel']
+                if len(channels) != channel_count:
+                    continue
+                identifiers = [node.get('Id', '') for node in channels]
+                if len(set(identifiers)) != channel_count or not all(
+                    value.startswith('Channel:') and value[8:].isdecimal() for value in identifiers
+                ):
+                    continue
+                # Zeiss metadata can use sparse acquisition IDs (0, 2, 4, 6)
+                # even though libCZI returns the channels in a dense stack.
+                numeric_ids = [int(value[8:]) for value in identifiers]
+                positions = numeric_ids if set(numeric_ids) == set(range(channel_count)) else range(channel_count)
+                for index, node in zip(positions, channels):
+                    name = node.get('Name', '').strip()
+                    if name:
+                        names.setdefault(index, set()).add(name)
+        else:
+            with tiff.TiffFile(file_path) as tif:
+                values = (tif.lsm_metadata or {}).get('ChannelColors', {}).get('ColorNames', ())
+            if len(values) == channel_count:
+                for index, value in enumerate(values):
+                    if isinstance(value, bytes):
+                        value = value.decode('utf-8', errors='replace')
+                    if isinstance(value, str) and value.strip():
+                        names[index] = {value.strip()}
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, ET.ParseError):
+        names.clear()
+    return tuple(f'{index}: {next(iter(names[index]))}'
+                 if len(names.get(index, ())) == 1 else f'Channel {index}'
+                 for index in range(channel_count))
+
+
 def open_image(file_path):
     """Open CZI lazily by Z/channel; stage LSM directly into a disk mapping."""
     file_path = str(Path(file_path).resolve())

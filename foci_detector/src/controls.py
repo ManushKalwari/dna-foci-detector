@@ -1,5 +1,5 @@
 """Application controls with automatic or custom spot search sizes."""
-from qtpy.QtCore import Qt, Signal
+from qtpy.QtCore import QSignalBlocker, Qt, Signal
 from qtpy.QtWidgets import (
     QWidget, QScrollArea, QVBoxLayout, QFormLayout, QGroupBox, QLabel,
     QComboBox, QDoubleSpinBox, QPushButton, QToolButton, QLineEdit, QCheckBox,
@@ -41,9 +41,17 @@ class DetectionControls(QScrollArea):
 
         _, images = section('Images')
         images.addWidget(file_widget)
+        self.preview_file = QComboBox()
+        self.preview_file.hide()
+        images.addWidget(self.preview_file)
+        self.review_channels = QPushButton('Review channels')
+        self.review_channels.setEnabled(False)
+        images.addWidget(self.review_channels)
 
         self.nuclei_group, nuclei = section('Nuclei')
         form = QFormLayout()
+        self.nuclear_channel = QComboBox()
+        form.addRow('Nuclear segmentation channel', self.nuclear_channel)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         self.model = QComboBox()
         self.model.addItems(['cyto3', 'nuclei'])
@@ -74,14 +82,8 @@ class DetectionControls(QScrollArea):
         self.spots_group, spots = section('Spots')
         mode_form = QFormLayout()
         self.primary_channel = QComboBox()
-        for index, name in enumerate(('DNA', 'Foci', 'AF488', 'Ch4')):
-            self.primary_channel.addItem(f'{index}: {name}', index)
-        self.primary_channel.setCurrentIndex(1)
         self.secondary_channel = QComboBox()
-        self.secondary_channel.addItem('Off', None)
-        for index, name in enumerate(('DNA', 'Foci', 'AF488', 'Ch4')):
-            self.secondary_channel.addItem(f'{index}: {name}', index)
-        self.secondary_channel.setCurrentIndex(0)
+        self.set_channels(())
         mode_form.addRow('Primary foci channel', self.primary_channel)
         mode_form.addRow('Secondary foci channel', self.secondary_channel)
         self.size_mode = QComboBox()
@@ -186,6 +188,7 @@ class DetectionControls(QScrollArea):
         self.minimum_spot_volume.valueChanged.connect(lambda *_: self.volume_changed.emit())
         self.primary_channel.currentIndexChanged.connect(lambda *_: self.channel_changed.emit())
         self.secondary_channel.currentIndexChanged.connect(lambda *_: self.channel_changed.emit())
+        self.nuclear_channel.currentIndexChanged.connect(lambda *_: self.channel_changed.emit())
         self.size_cutoffs.textChanged.connect(lambda *_: self.analysis_changed.emit())
         self.envelope_cutoff.valueChanged.connect(lambda *_: self.analysis_changed.emit())
         self.colocalization_cutoff.valueChanged.connect(lambda *_: self.analysis_changed.emit())
@@ -220,15 +223,20 @@ class DetectionControls(QScrollArea):
     def size_limits(self):
         return SpotSizeLimits(min_volume_um3=self.minimum_spot_volume.value() or None)
 
+    def set_channels(self, labels, roles=(None, None, None)):
+        menus = (self.nuclear_channel, self.primary_channel, self.secondary_channel)
+        blockers = [QSignalBlocker(menu) for menu in menus]
+        for menu, placeholder, role in zip(menus, ('Select channel', 'Select channel', 'Off'), roles):
+            menu.clear()
+            menu.addItem(placeholder, None)
+            for index, label in enumerate(labels):
+                menu.addItem(label, index)
+            menu.setCurrentIndex(menu.findData(role) if role is not None else 0)
+        del blockers
+
     def channel_settings(self):
-        primary = int(self.primary_channel.currentData())
-        secondary = self.secondary_channel.currentData()
-        secondary = None if secondary is None else int(secondary)
-        if primary == 2:
-            raise ValueError('Primary foci channel cannot also be the AF488 nucleus channel (2).')
-        if secondary is not None and secondary in (2, primary):
-            raise ValueError('Secondary foci channel must differ from the nucleus and primary channels.')
-        return primary, secondary
+        return tuple(menu.currentData() for menu in
+                     (self.nuclear_channel, self.primary_channel, self.secondary_channel))
 
     def spatial_settings(self):
         return SpatialAnalysisSettings(
@@ -239,26 +247,26 @@ class DetectionControls(QScrollArea):
 
     def refresh_state(self, completed_search=None, completed_channels=None,
                       has_results=False, busy=False,
-                      preview_loading=False, preview_open=False):
+                      preview_loading=False, preview_open=False, channel_error='',
+                      has_inputs=False, channels_changed=False):
         try:
             selected = self.search_settings()
-            channels = self.channel_settings()
             self.spatial_settings()
-            error = ''
+            error = channel_error
         except ValueError as exc:
             selected = None
-            channels = None
             error = str(exc)
         self.error.setText(error)
         self.error.setVisible(bool(error))
         pending = (not error and has_results and
                    ((completed_search is not None and selected != completed_search) or
-                    (completed_channels is not None and channels != completed_channels)))
-        reason = ('Detection channels changed.' if completed_channels is not None
-                  and channels != completed_channels else 'Search range changed.')
+                    channels_changed))
+        reason = 'Detection channels changed.' if channels_changed else 'Search range changed.'
         self.pending.setText(f'{reason} Run detection again.' if pending else '')
         self.pending.setVisible(bool(pending))
-        self.run_button.setEnabled(not error and not busy)
+        self.run_button.setEnabled(has_inputs and not error and not busy)
+        self.preview_file.setEnabled(not busy)
+        self.review_channels.setEnabled(has_inputs and has_results and not busy)
         self.export_widget.setEnabled(not error and has_results and not busy)
         self.nuclei_group.setEnabled(not busy)
         self.spots_group.setEnabled(not busy)

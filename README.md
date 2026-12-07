@@ -50,7 +50,10 @@ isolated from Napari.
 .\.venv\Scripts\python.exe .\foci_detector\app.py
 ```
 
-Select or drop CZI or LSM files, review the settings, and click **Run
+Select or drop CZI or LSM files to preview every channel. Use the layer
+visibility controls to inspect the stains and select nuclear, primary foci,
+and optional secondary foci channels for each image. Click **Review channels**
+after a run to revisit those choices. Review the settings and click **Run
 detection**. The default minimum spot volume is `0.2 µm³`. Setting it to zero
 disables volume filtering.
 

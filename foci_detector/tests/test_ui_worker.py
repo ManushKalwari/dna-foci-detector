@@ -381,6 +381,9 @@ class WorkerUITests(unittest.TestCase):
         from src.spot_selection import SpotSearchSettings
         result = self._cached_result()
         self.app.state.update(results=[result], completed_search=SpotSearchSettings())
+        path = Path('sample.czi')
+        self.app.state.update(channel_previews=[SimpleNamespace(path=path)],
+                              channel_roles={path: (2, 1, None)})
         controls = self.app.controls
         controls.size_mode.setCurrentText('Custom range')
         previous = result.spot_selection
@@ -406,14 +409,58 @@ class WorkerUITests(unittest.TestCase):
         self.app.controls.minimum_spot_volume.setValue(0.)
         self.assertIsNone(self.app.current_size_limits().min_volume_um3)
 
-    def test_file_picker_and_drop_use_the_same_start_path(self):
+    def test_file_picker_and_drop_use_the_same_preview_path(self):
         paths = [Path('sample.czi')]
-        with patch.object(self.app, 'start_detection') as start:
+        with patch.object(self.app, 'open_channel_previews') as start:
             self.app.detect_spots(paths)
             start.assert_called_once_with(paths)
             start.reset_mock()
             self.app.handle_file_drop(self.app.viewer, paths + [Path('ignored.txt')])
             start.assert_called_once_with(paths)
+
+    def test_batch_previews_save_roles_per_image_and_pass_them_to_detection(self):
+        from qtpy.QtCore import QEventLoop, QTimer
+        from threading import Event
+        first = Path('five.czi').resolve()
+        second = Path('three.lsm').resolve()
+        app = self.app
+        loop = QEventLoop()
+        with patch.object(app, 'open_image', side_effect=[
+            np.zeros((3, 5, 8, 8)), np.zeros((3, 3, 8, 8))
+        ]), patch.object(app, 'image_channel_labels', side_effect=[
+            ('0: GFP', 'Channel 1', 'Channel 2', 'Channel 3', '4: GFP'),
+            ('Channel 0', 'Channel 1', 'Channel 2'),
+        ]):
+            app.open_channel_previews([first, second])
+            app.state['channel_worker'].finished.connect(loop.quit)
+            QTimer.singleShot(5000, loop.quit)
+            loop.exec_()
+        controls = app.controls
+        self.assertEqual(controls.primary_channel.count(), 6)
+        self.assertEqual(controls.primary_channel.itemText(5), '4: GFP')
+        self.assertFalse(controls.run_button.isEnabled())
+        controls.nuclear_channel.setCurrentIndex(1)
+        controls.primary_channel.setCurrentIndex(5)
+        controls.secondary_channel.setCurrentIndex(2)
+        controls.preview_file.setCurrentIndex(1)
+        self.assertEqual(controls.channel_settings(), (None, None, None))
+        controls.nuclear_channel.setCurrentIndex(3)
+        controls.primary_channel.setCurrentIndex(3)
+        self.assertFalse(controls.run_button.isEnabled())
+        controls.primary_channel.setCurrentIndex(1)
+        self.assertTrue(controls.run_button.isEnabled())
+        controls.preview_file.setCurrentIndex(0)
+        self.assertEqual(controls.channel_settings(), (0, 4, 1))
+        with patch.object(app, 'run_detection') as detect:
+            worker = app.run_batch_detection([first, second], cancel_event=Event(),
+                                             channel_settings=app.state['channel_roles'])
+            worker.finished.connect(loop.quit)
+            QTimer.singleShot(5000, loop.quit)
+            worker.start()
+            loop.exec_()
+        self.assertEqual([(call.kwargs['roi_channel'], call.kwargs['spot_channel'],
+                           call.kwargs['secondary_spot_channel'])
+                          for call in detect.call_args_list], [(0, 4, 1), (2, 0, None)])
 
 
 if __name__ == '__main__':

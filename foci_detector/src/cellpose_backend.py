@@ -309,7 +309,7 @@ def filter_signal_instances(labels, image, spacing, minimum_um3, minimum_ratio):
 
 def segment_cellpose(stack, spacing, settings):
     started = time.perf_counter()
-    report(f'Preparing AF488 nucleus stack for Cellpose {settings.model}')
+    report(f'Preparing selected nuclear channel for Cellpose {settings.model}')
     image, grid_spacing = prepare_grid(stack, spacing, settings.max_xy)
     diameter = None if settings.diameter_um is None else settings.diameter_um / grid_spacing[2]
     arguments = dict(model=settings.model, diameter_px=diameter,
@@ -333,7 +333,7 @@ def segment_cellpose(stack, spacing, settings):
         raise RuntimeError(f'Cellpose {settings.model} detected no nuclei after signal validation '
                            f'and the {settings.min_volume_um3:g} µm³ minimum-volume filter. '
                            'Review the nucleus channel, diameter, or segmentation settings. '
-                           'Try the other Cellpose model or review the AF488 nuclear channel.')
+                           'Try the other Cellpose model or review the selected nuclear channel.')
     mask = allocate(labels.shape, dtype=bool)
     # Projection is display-only; smallest Z wins in overlapping XY columns.
     projection = np.zeros(labels.shape[1:], dtype=np.int32)
