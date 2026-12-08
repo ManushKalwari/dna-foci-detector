@@ -430,12 +430,21 @@ class WorkerUITests(unittest.TestCase):
         ]), patch.object(app, 'image_channel_labels', side_effect=[
             ('0: GFP', 'Channel 1', 'Channel 2', 'Channel 3', '4: GFP'),
             ('Channel 0', 'Channel 1', 'Channel 2'),
-        ]):
-            app.open_channel_previews([first, second])
+        ]), patch.object(app.viewer, 'add_image', side_effect=lambda *a, **kw: SimpleNamespace(
+            name=kw['name'], visible=kw['visible'])):
+            app.detect_spots.file_path.value = (first, second)
             app.state['channel_worker'].finished.connect(loop.quit)
             QTimer.singleShot(5000, loop.quit)
             loop.exec_()
+        layers = app.state['input_layers']
+        self.assertEqual([layer.name for layer in layers],
+                         ['0: GFP', 'Channel 1', 'Channel 2', 'Channel 3', '4: GFP'])
+        self.assertEqual([layer.visible for layer in layers], [True, False, False, False, False])
         controls = app.controls
+        app.show_selected_input_channel(SimpleNamespace(value=layers[4]))
+        self.assertEqual([layer.visible for layer in layers], [False, False, False, False, True])
+        app.show_selected_input_channel(SimpleNamespace(value=None))
+        self.assertTrue(layers[4].visible)
         self.assertEqual(controls.primary_channel.count(), 6)
         self.assertEqual(controls.primary_channel.itemText(5), '4: GFP')
         self.assertFalse(controls.run_button.isEnabled())

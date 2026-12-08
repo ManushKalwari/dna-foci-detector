@@ -18,9 +18,12 @@ Source images are never modified.
 
 ## Method
 
-1. Cellpose segments nuclei in 3D or by linked XY slices.
+1. Cellpose segments nuclei in 3D or by linked XY slices. A local refinement
+   checks touching labels with a persistent concave interface and axially
+   separated interiors. It moves the shared boundary only when the nuclear
+   stain shows a stronger edge there.
 2. A multiscale 3D Difference-of-Gaussians detector finds local maxima inside
-   the nuclear masks.
+   the nuclear masks. Each focus belongs to the 3D label at its peak.
 3. Weak candidates and repeated peaks across adjacent Z planes are removed.
 4. A marker-controlled local half-prominence watershed measures each retained
    focus on the native-resolution foci channel.
@@ -51,7 +54,7 @@ isolated from Napari.
 ```
 
 Select or drop CZI or LSM files to preview every channel. Use the layer
-visibility controls to inspect the stains and select nuclear, primary foci,
+layer list on the left to inspect the stains, then select nuclear, primary foci,
 and optional secondary foci channels for each image. Click **Review channels**
 after a run to revisit those choices. Review the settings and click **Run
 detection**. The default minimum spot volume is `0.2 µm³`. Setting it to zero

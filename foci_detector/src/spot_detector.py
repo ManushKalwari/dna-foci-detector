@@ -22,6 +22,7 @@ from src.spot_selection import (
     apply_secondary_selection, refresh_colocalization,
 )
 from src.spatial_analysis import annotate_focus_distances
+from src.nuclear_interface import native_edge_crop
 from src.nuclei_segmenter import segment_nuclei
 from src.cellpose_backend import label_counts
 from src.display import prepare_display_channels, prepare_foci_display
@@ -345,35 +346,6 @@ def _erode_labels_3d(roi_labels_3d: np.ndarray, iterations: int = 1) -> np.ndarr
     return out
 
 
-def _assign_label_by_local_majority(
-    roi_labels_3d: np.ndarray,
-    z: int,
-    y: int,
-    x: int,
-    radius_hint: float,
-) -> int:
-    """
-    Assign a spot to the nucleus occupying most pixels around the spot center,
-    rather than trusting one boundary voxel.
-    """
-    Z, H, W = roi_labels_3d.shape
-    rz = 1
-    rxy = max(2, int(np.ceil(0.8 * radius_hint)))
-
-    z0 = max(0, z - rz)
-    z1 = min(Z, z + rz + 1)
-    y0 = max(0, y - rxy)
-    y1 = min(H, y + rxy + 1)
-    x0 = max(0, x - rxy)
-    x1 = min(W, x + rxy + 1)
-
-    patch = roi_labels_3d[z0:z1, y0:y1, x0:x1]
-    labels, counts = np.unique(patch[patch > 0], return_counts=True)
-    if labels.size == 0:
-        return 0
-    return int(labels[np.argmax(counts)])
-
-
 # ============================================================
 # 3D CANDIDATE EXTRACTION + MERGE
 # ============================================================
@@ -488,7 +460,7 @@ def _extract_3d_candidates(
         if feats["snr"] < prominence_noise_k:
             continue
 
-        label_id = _assign_label_by_local_majority(roi_labels_3d, z=z, y=y, x=x, radius_hint=r)
+        label_id = int(roi_labels_3d[z, y, x])
         if label_id <= 0:
             continue
 
@@ -778,9 +750,13 @@ def run_detection(
             secondary_spot_stack = secondary_spot_stack[z_trim_planes:-z_trim_planes]
 
     report('Segmenting nuclei')
+    def read_nuclear_edges(box):
+        return native_edge_crop(img, roi_channel, box, scale, voxel_size, z_trim_planes)
+
     seg = segment_nuclei(roi_stack, z_trim=0, validation_params=nucleus_params,
                          voxel_size_um_zyx=tuple(np.asarray(voxel_size) * scale),
-                         settings=segmentation_settings)
+                         settings=segmentation_settings,
+                         edge_crop=read_nuclear_edges if tuple(scale) != (1, 1, 1) else None)
 
     report('Detecting foci')
     processing_spacing = np.asarray(voxel_size) * scale

@@ -17,6 +17,7 @@ from scipy.ndimage import binary_fill_holes, find_objects, distance_transform_ed
 from skimage.transform import resize
 
 from src.memory import allocate, check_cancelled, report
+from src.nuclear_interface import refine_nuclear_interfaces
 
 _session = ContextVar('segmentation_session', default=None)
 
@@ -307,7 +308,7 @@ def filter_signal_instances(labels, image, spacing, minimum_um3, minimum_ratio):
     return rejected, unavailable
 
 
-def segment_cellpose(stack, spacing, settings):
+def segment_cellpose(stack, spacing, settings, edge_crop=None):
     started = time.perf_counter()
     report(f'Preparing selected nuclear channel for Cellpose {settings.model}')
     image, grid_spacing = prepare_grid(stack, spacing, settings.max_xy)
@@ -328,6 +329,9 @@ def segment_cellpose(stack, spacing, settings):
         labels, image, grid_spacing, settings.min_volume_um3, settings.min_signal_ratio)
     labels = restore_labels(labels, stack.shape)
     rejected = filter_small_instances(labels, spacing, settings.min_volume_um3)
+    report('Checking nuclear interfaces')
+    interfaces = refine_nuclear_interfaces(labels, stack, spacing, edge_crop=edge_crop,
+                                           min_volume_um3=settings.min_volume_um3)
     sizes = label_counts(labels)
     if not sizes:
         raise RuntimeError(f'Cellpose {settings.model} detected no nuclei after signal validation '
@@ -354,7 +358,8 @@ def segment_cellpose(stack, spacing, settings):
                        min_signal_ratio=settings.min_signal_ratio,
                        diameter_um=float(diagnostics['diameter_px']*grid_spacing[2]),
                        estimated_diameter_um=float(diagnostics.get('estimated_diameter_px', diagnostics['diameter_px'])*grid_spacing[2]),
-                       instance_voxel_counts=sizes, total_seconds=time.perf_counter()-started)
+                       nuclear_interfaces=interfaces, instance_voxel_counts=sizes,
+                       total_seconds=time.perf_counter()-started)
     diagnostics['mask_review_required'] = bool(diagnostics.get('diameter_clamped_for_memory') or unavailable)
     centers = []
     for label_id in sizes:

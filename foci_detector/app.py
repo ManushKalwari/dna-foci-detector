@@ -191,6 +191,7 @@ def refresh_controls():
                                   channels_changed=changed)
     if state.get('showing_channel_preview'):
         controls.preview_button.setEnabled(False)
+        controls.review_channels.hide()
     return valid
 
 
@@ -452,6 +453,7 @@ def toggle_3d_preview():
 
 def show_results(results):
     state['showing_channel_preview'] = False
+    state.pop('input_layers', None)
     close_3d_preview()
     # Clear old layers before releasing their disk mappings.
     viewer.layers.clear()
@@ -669,6 +671,11 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
                                        'keep CPU inference within the memory budget.')
                     if diagnostics.get('signal_support_unavailable'):
                         details.append('  Review mask: local background was unavailable for some instances.')
+                    interfaces = diagnostics.get('nuclear_interfaces', {})
+                    if interfaces.get('flagged_pairs'):
+                        details.append(
+                            f"  Nuclear interfaces: {interfaces['flagged_pairs']} concave contacts checked, "
+                            f"{len(interfaces['refined_pairs'])} refined.")
             if outcome.failures:
                 details.append('\nSkipped files:')
                 details.extend(f"{path}\n  {reason}" for path, reason in outcome.failures)
@@ -739,6 +746,15 @@ def load_channel_previews(paths, cancel_event):
     return previews, failures
 
 
+def show_selected_input_channel(event):
+    layers = state.get('input_layers', ())
+    selected = event.value
+    if not any(layer is selected for layer in layers):
+        return
+    for layer in layers:
+        layer.visible = layer is selected
+
+
 def show_channel_preview(*_):
     index = controls.preview_file.currentIndex()
     previews = state.get('channel_previews', ())
@@ -747,18 +763,24 @@ def show_channel_preview(*_):
     preview = previews[index]
     state['showing_channel_preview'] = True
     close_3d_preview()
+    state.pop('input_layers', None)
     viewer.layers.clear()
     for key in ('stain_layers', 'boundary_layer', 'accepted_layer', 'secondary_layer'):
         state.pop(key, None)
     controls.set_secondary_view_available(False)
     controls.set_channels(preview.labels, state['channel_roles'][preview.path])
-    for channel, label in enumerate(preview.labels):
+    state['input_layers'] = [
         viewer.add_image(lazy_stack(preview.image[:, channel], preview.workspace),
                          name=label, colormap='gray', visible=channel == 0,
                          contrast_limits=preview.limits[channel])
+        for channel, label in enumerate(preview.labels)
+    ]
+    if state['input_layers']:
+        viewer.layers.selection.active = state['input_layers'][0]
     viewer.dims.set_point(0, preview.image.shape[0] // 2)
+    viewer.reset_view()
     viewer.text_overlay.text = f'Channel preview: {preview.path.name}'
-    viewer.status = 'Toggle layers to inspect channels, then assign their roles.'
+    viewer.status = 'Click a channel in the layer list to preview it, then assign channel roles.'
     refresh_controls()
 
 
@@ -898,8 +920,9 @@ controls.analysis_changed.connect(update_spot_selection)
 controls.channel_changed.connect(channel_roles_changed)
 controls.view_changed.connect(update_display_view)
 controls.preview_button.clicked.connect(toggle_3d_preview)
-detect_spots.file_path.changed.connect(detect_spots)
+detect_spots.file_path.changed.connect(open_channel_previews)
 controls.preview_file.currentIndexChanged.connect(show_channel_preview)
+viewer.layers.selection.events.active.connect(show_selected_input_channel)
 controls.review_channels.clicked.connect(show_channel_preview)
 controls.run_button.clicked.connect(lambda: start_detection(
     [preview.path for preview in state.get('channel_previews', ())]))

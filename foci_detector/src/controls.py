@@ -45,6 +45,7 @@ class DetectionControls(QScrollArea):
         self.preview_file.hide()
         images.addWidget(self.preview_file)
         self.review_channels = QPushButton('Review channels')
+        self.review_channels.hide()
         self.review_channels.setEnabled(False)
         images.addWidget(self.review_channels)
 
@@ -266,6 +267,7 @@ class DetectionControls(QScrollArea):
         self.pending.setVisible(bool(pending))
         self.run_button.setEnabled(has_inputs and not error and not busy)
         self.preview_file.setEnabled(not busy)
+        self.review_channels.setVisible(has_inputs and has_results)
         self.review_channels.setEnabled(has_inputs and has_results and not busy)
         self.export_widget.setEnabled(not error and has_results and not busy)
         self.nuclei_group.setEnabled(not busy)

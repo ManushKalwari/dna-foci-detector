@@ -412,7 +412,7 @@ def segment_nuclei_legacy(
 
 
 def segment_nuclei(roi_stack, channel_nucleus=2, z_trim=5, validation_params=None,
-                   voxel_size_um_zyx=None, settings=None):
+                   voxel_size_um_zyx=None, settings=None, edge_crop=None):
     """Segment whole nuclei; Cellpose adds no Z trimming to the supplied stack."""
     from src.cellpose_backend import SegmentationSettings, segment_cellpose
     config = settings if isinstance(settings, SegmentationSettings) else SegmentationSettings(**(settings or {}))
@@ -420,4 +420,4 @@ def segment_nuclei(roi_stack, channel_nucleus=2, z_trim=5, validation_params=Non
         return segment_nuclei_legacy(roi_stack, channel_nucleus, z_trim, validation_params)
     if voxel_size_um_zyx is None:
         raise ValueError('Physical voxel sizes are required for Cellpose segmentation.')
-    return segment_cellpose(roi_stack, voxel_size_um_zyx, config)
+    return segment_cellpose(roi_stack, voxel_size_um_zyx, config, edge_crop=edge_crop)
