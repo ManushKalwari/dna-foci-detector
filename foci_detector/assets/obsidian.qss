@@ -1,0 +1,97 @@
+QMainWindow, QDockWidget, QWidget#obsidianRail {
+    background: #09090B;
+    color: #F4F4F5;
+}
+QMainWindow::separator { background: rgba(255, 255, 255, 16); width: 1px; height: 1px; }
+QDockWidget { border: none; }
+QWidget#obsidianFiles { background: #09090B; }
+QScrollArea#obsidianSettings, QWidget#obsidianSettingsContent, QTextEdit#obsidianReport {
+    background: #111114;
+    border: none;
+    border-radius: 18px;
+}
+QFrame#obsidianSection { border: none; background: #09090B; border-radius: 10px; }
+QLabel#obsidianHeading {
+    font-weight: 600;
+    color: #F4F4F5;
+}
+QWidget#obsidianSettingsContent QLabel, QWidget#obsidianFiles QLabel {
+    font-size: 12px;
+}
+QLabel#obsidianFieldLabel {
+    color: #A1A1AA;
+}
+QToolButton#obsidianDisclosure {
+    background: #111114;
+    color: #F4F4F5;
+    border: none;
+    border-radius: 8px;
+    padding: 7px 9px;
+    font-size: 12px;
+}
+QToolButton#obsidianDisclosure:hover, QToolButton#obsidianDisclosure:checked {
+    background: #1C1C21;
+}
+QWidget#obsidianSettingsContent QCheckBox { font-size: 12px; spacing: 6px; }
+QWidget#obsidianSettingsContent QComboBox, QWidget#obsidianSettingsContent QLineEdit,
+QWidget#obsidianSettingsContent QDoubleSpinBox, QWidget#obsidianFiles QComboBox {
+    background: #1C1C21;
+    border: none;
+    border-radius: 10px;
+    padding: 5px 8px;
+    font-size: 12px;
+}
+QWidget#obsidianSettingsContent QComboBox::drop-down, QWidget#obsidianFiles QComboBox::drop-down {
+    border: none;
+}
+QWidget#obsidianSettingsContent QComboBox QAbstractItemView,
+QWidget#obsidianFiles QComboBox QAbstractItemView {
+    background: #1C1C21;
+    border: none;
+    border-radius: 18px;
+    selection-background-color: #26262C;
+}
+QWidget#obsidianSettingsContent QPushButton, QWidget#obsidianFiles QPushButton {
+    background: #1C1C21;
+    border: none;
+    border-radius: 10px;
+    padding: 6px 12px;
+    font-size: 12px;
+}
+QWidget#obsidianSettingsContent QPushButton:hover, QWidget#obsidianFiles QPushButton:hover {
+    background: #26262C;
+}
+QScrollBar:vertical { background: transparent; width: 6px; margin: 0px; border: none; }
+QScrollBar:horizontal { background: transparent; height: 6px; margin: 0px; border: none; }
+QScrollBar::handle { background: rgba(255, 255, 255, 38); border-radius: 3px; min-height: 18px; min-width: 18px; }
+QScrollBar::add-line, QScrollBar::sub-line { background: transparent; width: 0px; height: 0px; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+QFrame#obsidianBar {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(28, 28, 34, 228), stop:1 rgba(12, 12, 15, 238));
+    border: 1px solid rgba(255, 255, 255, 32);
+    border-radius: 18px;
+}
+QFrame#obsidianBar QPushButton[ghost="true"] {
+    background: rgba(255, 255, 255, 10);
+    border: 1px solid rgba(255, 255, 255, 18);
+    border-radius: 10px;
+    color: #F4F4F5;
+    font-size: 12px;
+    padding: 6px 12px;
+}
+QFrame#obsidianBar QPushButton[ghost="true"]:hover, QFrame#obsidianBar QPushButton[ghost="true"]:checked {
+    background: rgba(255, 255, 255, 24);
+}
+QFrame#obsidianBar QPushButton[ghost="true"]:disabled { color: #71717A; background: transparent; }
+QLabel#obsidianStatus { background: transparent; color: #A1A1AA; font-size: 12px; }
+QPushButton#obsidianRun {
+    color: #09090B;
+    background: #FFFFFF;
+    border: none;
+    border-radius: 17px;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 0px;
+}
+QPushButton#obsidianRun:hover { background: #E4E4E7; }
+QPushButton#obsidianRun:disabled { background: #71717A; }

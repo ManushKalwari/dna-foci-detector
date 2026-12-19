@@ -7,11 +7,14 @@ def check_runtime():
     import imagecodecs
     import magicgui
     import napari
+    import qtpy
     import vispy
     from napari.components import ViewerModel
     from napari.qt import get_qapp
     from qtpy.QtWidgets import QWidget
 
+    if qtpy.API_NAME != 'PySide6':
+        raise RuntimeError(f'Expected PySide6, found {qtpy.API_NAME}')
     application = get_qapp()
     widget = QWidget()
     model = ViewerModel()

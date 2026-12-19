@@ -45,12 +45,14 @@ printf '%s\n' \
     --workpath "$BUILD_DIR/viewer-work" \
     --specpath "$BUILD_DIR" \
     --paths "$APP_DIR" \
+    --add-data "$APP_DIR/assets:assets" \
     --collect-all napari --collect-all vispy --collect-all napari_builtins \
     --collect-all napari_svg --collect-all napari_console \
     --collect-all aicspylibczi --collect-all imagecodecs --collect-all magicgui \
     --recursive-copy-metadata napari \
     --exclude-module torch --exclude-module cellpose \
-    --exclude-module PySide6 --exclude-module PyQt6 \
+    --hidden-import PySide6.QtWidgets \
+    --exclude-module PyQt5 --exclude-module PyQt6 \
     "$SCRIPT_DIR/launch_app.py"
 
 APP_BUNDLE="$DIST_DIR/DNA_Foci_Detector.app"

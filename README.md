@@ -53,12 +53,20 @@ isolated from Napari.
 .\.venv\Scripts\python.exe .\foci_detector\app.py
 ```
 
-Select or drop CZI or LSM files to preview every channel. Use the layer
-layer list on the left to inspect the stains, then select nuclear, primary foci,
-and optional secondary foci channels for each image. Click **Review channels**
-after a run to revisit those choices. Review the settings and click **Run
-detection**. The default minimum spot volume is `0.2 µm³`. Setting it to zero
-disables volume filtering.
+Use **Open** on the bottom bar or drop CZI or LSM files into the window.
+Inspect the stains in the left rail and choose the nuclear, primary foci,
+and optional secondary foci channels for each image in **Detection settings**.
+Use the round **Run detection** button to start. Click **Review channels**
+after a run to revisit the channel choices. The default minimum spot volume
+is `0.2 µm³`. Setting it to zero disables volume filtering.
+
+The Obsidian shell uses Napari 0.6.6 and PySide6/Qt 6.8.3. If the bottom bar
+flickers or clips over the image on Windows, launch it as an owned tool window.
+
+```powershell
+$env:DNA_FOCI_FLOATING_BAR = 'tool'
+.\.venv\Scripts\python.exe .\foci_detector\app.py
+```
 
 ## Output
 
@@ -102,6 +110,14 @@ assumed to be registered.
 Export also writes `foci_size_bin_counts_all_images.csv`,
 `focus_spatial_analysis_all_images.csv`, and
 `focus_colocalization_all_images.csv`.
+
+Enable **Measure nucleolus proximity (Channel 2)** before running detection to
+segment dark regions inside the existing nuclear masks at native 3D resolution.
+Review the **Nucleolus boundaries** layer across Z slices. **Export CSV** adds
+`focus_nucleolus_proximity_all_images.csv` with one row per counted focus, its
+distance to the nearest putative nucleolus in the same nucleus, and whether the
+distance is at or below the cutoff. A focus inside a region has distance zero.
+Changing the cutoff updates the next export using the cached distances.
 
 ## Tests
 

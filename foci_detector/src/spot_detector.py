@@ -22,6 +22,7 @@ from src.spot_selection import (
     apply_secondary_selection, refresh_colocalization,
 )
 from src.spatial_analysis import annotate_focus_distances
+from src.nucleolus import NucleolusAnalysis, measure_nucleolus_proximity
 from src.nuclear_interface import native_edge_crop
 from src.nuclei_segmenter import segment_nuclei
 from src.cellpose_backend import label_counts
@@ -135,6 +136,7 @@ class DetectionResult:
     secondary_spot_selection: object = None
     secondary_nucleus_counts: dict | None = None
     colocalization_cutoff_um: float | None = None
+    nucleolus_analysis: NucleolusAnalysis | None = None
     colocalization_matches: list[dict] | None = None
 
 
@@ -691,6 +693,7 @@ def run_detection(
     spot_size_limits=None,
     secondary_spot_channel: int | None = None,
     colocalization_cutoff_um: float | None = None,
+    nucleolus_enabled: bool = False,
 ) -> DetectionResult:
     if spot_params is None:
         spot_params = {}
@@ -830,6 +833,12 @@ def run_detection(
         raise RuntimeError('Candidate/measurement alignment failed.')
     candidates = tuple(SpotCandidate.create(i, blob, measurement)
                        for (i, blob), measurement in zip(ordered_detections, focus_measurements))
+    nucleolus_analysis = None
+    if nucleolus_enabled:
+        nucleolus_analysis = measure_nucleolus_proximity(
+            img, seg['roi_labels_3d'], scale, z_trim_planes, voxel_size,
+            ((spot_channel, candidates), (secondary_spot_channel, secondary_candidates)),
+        )
     limits = []
     for channel in range(img.shape[1]):
         report(f'Preparing viewer contrast: channel {channel + 1}/{img.shape[1]}')
@@ -878,6 +887,7 @@ def run_detection(
         secondary_focus_measurements=secondary_measurements,
         secondary_spot_candidates=secondary_candidates,
         colocalization_cutoff_um=colocalization_cutoff_um,
+        nucleolus_analysis=nucleolus_analysis,
     )
     apply_spot_selection(result, selection_limits)
     apply_secondary_selection(result, selection_limits)

@@ -551,6 +551,47 @@ def save_spatial_analysis_csv(results, spatial_settings, output_dir=None):
     return str(path)
 
 
+def save_nucleolus_proximity_csv(results, cutoff_um, output_dir=None):
+    """Export cached nucleolar distances for the currently accepted foci."""
+    from src.nucleolus import NucleolusDistance
+    from src.spot_selection import accepted_candidates
+
+    rows = []
+    for result in results:
+        analysis = getattr(result, 'nucleolus_analysis', None)
+        if analysis is None:
+            continue
+        for secondary, channel in ((False, result.spot_channel),
+                                   (True, result.secondary_spot_channel)):
+            if channel is None:
+                continue
+            candidates = accepted_candidates(result, secondary=secondary)
+            numbers = _display_focus_numbers(candidates)
+            for candidate in candidates:
+                record = analysis.distances.get((channel, candidate.focus_id),
+                                                NucleolusDistance('no_region'))
+                distance = record.distance_um
+                rows.append(dict(
+                    source_image=Path(result.file_path).name,
+                    foci_channel=channel,
+                    nucleus_id=candidate.nucleus_id,
+                    focus_id=numbers[candidate.focus_id],
+                    candidate_id=candidate.focus_id,
+                    nucleolus_id=record.nucleolus_id,
+                    nucleolus_distance_um=distance,
+                    nucleolus_cutoff_um=cutoff_um,
+                    inside_nucleolus=record.inside,
+                    near_nucleolus=None if distance is None else distance <= cutoff_um,
+                    nucleolus_status=record.status,
+                ))
+    columns = ['source_image', 'foci_channel', 'nucleus_id', 'focus_id', 'candidate_id',
+               'nucleolus_id', 'nucleolus_distance_um', 'nucleolus_cutoff_um',
+               'inside_nucleolus', 'near_nucleolus', 'nucleolus_status']
+    path = _analysis_output_dir(results, output_dir) / 'focus_nucleolus_proximity_all_images.csv'
+    pd.DataFrame(rows, columns=columns).to_csv(path, index=False, encoding='utf-8-sig')
+    return str(path)
+
+
 def save_colocalization_csv(results, output_dir=None):
     rows = []
     for result in results:

@@ -18,6 +18,7 @@ from skimage.transform import resize
 
 from src.memory import allocate, check_cancelled, report
 from src.nuclear_interface import refine_nuclear_interfaces
+from src.nuclear_surface import refine_nuclear_surfaces
 
 _session = ContextVar('segmentation_session', default=None)
 
@@ -329,6 +330,10 @@ def segment_cellpose(stack, spacing, settings, edge_crop=None):
         labels, image, grid_spacing, settings.min_volume_um3, settings.min_signal_ratio)
     labels = restore_labels(labels, stack.shape)
     rejected = filter_small_instances(labels, spacing, settings.min_volume_um3)
+    report('Refining nuclear surfaces across Z')
+    surfaces = refine_nuclear_surfaces(labels, stack, spacing, settings.min_signal_ratio,
+                                       edge_crop=edge_crop)
+    rejected_after_refinement = filter_small_instances(labels, spacing, settings.min_volume_um3)
     report('Checking nuclear interfaces')
     interfaces = refine_nuclear_interfaces(labels, stack, spacing, edge_crop=edge_crop,
                                            min_volume_um3=settings.min_volume_um3)
@@ -358,6 +363,7 @@ def segment_cellpose(stack, spacing, settings, edge_crop=None):
                        min_signal_ratio=settings.min_signal_ratio,
                        diameter_um=float(diagnostics['diameter_px']*grid_spacing[2]),
                        estimated_diameter_um=float(diagnostics.get('estimated_diameter_px', diagnostics['diameter_px'])*grid_spacing[2]),
+                       nuclear_surfaces=surfaces, rejected_after_surface_refinement=rejected_after_refinement,
                        nuclear_interfaces=interfaces, instance_voxel_counts=sizes,
                        total_seconds=time.perf_counter()-started)
     diagnostics['mask_review_required'] = bool(diagnostics.get('diameter_clamped_for_memory') or unavailable)

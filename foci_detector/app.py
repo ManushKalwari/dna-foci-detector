@@ -1,3 +1,4 @@
+import os
 import traceback
 import signal
 from dataclasses import dataclass
@@ -5,19 +6,22 @@ from threading import Event
 from pathlib import Path
 from typing import Sequence
 
+os.environ.setdefault('QT_API', 'pyside6')
+
 import napari
 import numpy as np
-from magicgui import magicgui
 from napari.qt import get_qapp
 from napari.qt.threading import thread_worker, FunctionWorker
 from napari.utils.notifications import show_info, show_error, show_warning
-from qtpy.QtCore import QObject, QSignalBlocker, Signal, QTimer
+from qtpy.QtCore import QObject, QSignalBlocker, Qt, Signal, QTimer
+from qtpy.QtGui import QKeySequence, QShortcut
 from qtpy.QtWidgets import (
     QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QLabel,
-    QVBoxLayout, QTextEdit, QWidget, QPushButton,
+    QVBoxLayout, QTextEdit, QWidget, QPushButton, QFileDialog,
 )
 
 from src.controls import DetectionControls
+from src.obsidian import FloatingControls, PreviewControls, load_inter, register_obsidian, style_chrome
 from src.spot_detector import run_detection
 from src.foci_measurement import focus_numbers_within_nuclei
 from src.spot_selection import (
@@ -28,7 +32,7 @@ from src.spot_selection import (
 from src.spatial_analysis import size_bin_definitions
 from src.utils import (
     save_counts_csv, save_focus_measurements_csv, save_size_bin_counts_csv,
-    save_spatial_analysis_csv, save_colocalization_csv,
+    save_spatial_analysis_csv, save_colocalization_csv, save_nucleolus_proximity_csv,
     SUPPORTED_IMAGE_EXTENSIONS, lazy_stack, image_voxel_size_um, open_image,
     image_channel_labels,
 )
@@ -85,7 +89,7 @@ class DetectionWorker(FunctionWorker):
 def run_batch_detection(file_paths, cancel_event,
                         voxel_size_overrides=None, segmentation_settings=None, spot_search_settings=None,
                         spot_size_limits=None, channel_settings=None,
-                        colocalization_cutoff_um=None):
+                        colocalization_cutoff_um=None, nucleolus_enabled=False):
     results = []
     failures = []
     voxel_size_overrides = voxel_size_overrides or {}
@@ -111,6 +115,7 @@ def run_batch_detection(file_paths, cancel_event,
                                    roi_channel=nuclear, spot_channel=primary,
                                    secondary_spot_channel=secondary,
                                    colocalization_cutoff_um=colocalization_cutoff_um,
+                                   nucleolus_enabled=nucleolus_enabled,
                                    voxel_size_override_um_zyx=voxel_size_overrides.get(
                                        str(Path(file_path).resolve())))
         except DetectionCancelled:
@@ -170,6 +175,8 @@ def current_spatial_settings():
 
 def refresh_controls():
     previews = state.get('channel_previews', ())
+    busy = bool(state.get('busy'))
+    floating_controls.set_busy(busy, detecting=busy and state.get('channel_worker') is None)
     roles = state.get('channel_roles', {})
     channel_error = ''
     if not state.get('busy'):
@@ -188,7 +195,10 @@ def refresh_controls():
                                   preview_loading=state.get('preview_worker') is not None,
                                   preview_open=state.get('preview_viewer') is not None,
                                   channel_error=channel_error, has_inputs=bool(previews),
-                                  channels_changed=changed)
+                                  channels_changed=changed,
+                                  nucleolus_changed=('completed_nucleolus' in state and
+                                                     controls.measure_nucleolus.isChecked() !=
+                                                     state['completed_nucleolus']))
     if state.get('showing_channel_preview'):
         controls.preview_button.setEnabled(False)
         controls.review_channels.hide()
@@ -303,6 +313,7 @@ def update_spot_selection(*_):
         secondary_layer.features = _candidate_features(secondary, spatial, matched)
     accepted = len(result.blobs_filtered)
     controls.counts.setText(f'{result.file_stem}: {accepted} counted / {len(candidates)} detected.')
+    controls.counts.show()
     viewer.text_overlay.text = (f'{result.file_stem}: {accepted} counted / {len(candidates)} detected across Z\n'
                                'Use the Z slider to inspect other slices')
     viewer.status = f'{result.file_stem}: {accepted} counted / {len(candidates)} detected'
@@ -344,8 +355,9 @@ def update_3d_spots():
         features = {'focus_id': np.arange(1, len(points) + 1)}
     layer.data = points * np.asarray(result.voxel_size_um_zyx)
     layer.features = features
-    preview.text_overlay.text = (f'{result.file_stem}: {len(points)} counted spots\n'
-                                 '3D preview. Drag to rotate; scroll to zoom.')
+    shell = state.get('preview_shell')
+    if shell is not None:
+        shell.set_count(len(points))
 
 
 def close_3d_preview():
@@ -353,6 +365,7 @@ def close_3d_preview():
     if worker is not None:
         worker.quit()
     preview = state.pop('preview_viewer', None)
+    state.pop('preview_shell', None)
     state.pop('preview_spots', None)
     state.pop('preview_source', None)
     if preview is not None:
@@ -388,8 +401,11 @@ def toggle_3d_preview():
             return
         preview = None
         try:
-            preview = napari.Viewer(title=f'{result.file_stem}: 3D preview', ndisplay=3,
+            preview = napari.Viewer(title=f'{result.file_stem}: 3D preview · Foci Detection',
+                                    ndisplay=3, show=False,
                                     axis_labels=('Z (µm)', 'Y (µm)', 'X (µm)'))
+            preview.theme = 'obsidian'
+            style_chrome(preview)
             state['preview_viewer'] = preview
             state['preview_source'] = result
             preview.add_image(data.nuclei, name='Nuclei (3D preview)', colormap='green',
@@ -406,29 +422,26 @@ def toggle_3d_preview():
                 face_color='red', border_color='white', canvas_size_limits=(5, 15),
                 features={'focus_id': np.empty(0, dtype=int)},
                 text={'string': '   {focus_id:.0f}', 'color': 'white', 'size': 12})
-            preview.text_overlay.visible = True
             preview.scale_bar.visible = True
             preview.scale_bar.unit = 'um'
-            update_3d_spots()
-            panel = QWidget()
-            layout = QVBoxLayout(panel)
-            layout.addWidget(QLabel('Display preview only. Measurements use the original image.'))
-            back = QPushButton('Back to slices')
-            back.clicked.connect(close_3d_preview)
-            layout.addWidget(back)
-            preview.window.add_dock_widget(panel, name='3D view', area='right')
             preview.reset_view()
 
             def on_closed(*_):
                 if state.get('preview_viewer') is preview:
                     state.pop('preview_viewer', None)
+                    state.pop('preview_shell', None)
                     state.pop('preview_spots', None)
                     state.pop('preview_source', None)
                     try:
                         refresh_controls()
                     except RuntimeError:
                         pass
-            preview.window._qt_window.destroyed.connect(on_closed)
+            preview_window = getattr(preview.window, '_qt_window', None)
+            if isinstance(preview_window, QWidget):
+                preview_window.destroyed.connect(on_closed)
+            preview.show()
+            state['preview_shell'] = PreviewControls(preview, close_3d_preview)
+            update_3d_spots()
         except Exception as error:
             close_3d_preview()
             show_error(f'Could not open 3D preview: {error}')
@@ -463,16 +476,38 @@ def show_results(results):
     trim = getattr(last, 'trimmed_z_planes', 0)
     translate = (scale - 1) / 2 + np.array([trim, 0, 0]) * scale
     transform = dict(scale=tuple(scale), translate=tuple(translate))
+    primary = getattr(last, 'spot_channel', 1)
+    secondary = getattr(last, 'secondary_spot_channel', None)
+    processed_channels = {channel for channel, attr in (
+        (primary, 'processed_foci'), (secondary, 'processed_secondary_foci'))
+        if channel is not None and getattr(last, attr, None) is not None}
+    image = getattr(last, 'img', None)
+    if image is not None:
+        source = getattr(last, 'file_path', None)
+        labels = next((preview.labels for preview in state.get('channel_previews', ())
+                       if source is not None and preview.path == Path(source).resolve()), ())
+        limits = getattr(last, 'contrast_limits', None)
+        for channel in range(image.shape[1]):
+            if channel in processed_channels:
+                continue
+            viewer.add_image(lazy_stack(image[:, channel], last._workspace),
+                             name=labels[channel] if channel < len(labels) else f'Channel {channel}',
+                             colormap='gray', visible=False,
+                             contrast_limits=limits[channel] if limits is not None else None)
     state['boundary_layer'] = viewer.add_labels(
         lazy_stack(last.roi_labels_3d, last._workspace),
         name='Nuclear boundary', opacity=.6, **transform)
-    state['boundary_layer'].contour = 1
+    state['boundary_layer'].contour = 3
+    nucleoli = getattr(last, 'nucleolus_analysis', None)
+    if nucleoli is not None and nucleoli.regions:
+        boundary = viewer.add_labels(nucleoli.boundary_layer_data(),
+                                     name='Nucleolus boundaries', opacity=.8)
+        boundary.contour = 7
     state['stain_layers'] = []
     state.pop('uncertain_layer', None)
     state.pop('secondary_layer', None)
-    secondary = getattr(last, 'secondary_spot_channel', None)
     for role, channel, attr, key, color in (
-        ('Primary', getattr(last, 'spot_channel', 1), 'processed_foci', 'accepted_layer', 'magenta'),
+        ('Primary', primary, 'processed_foci', 'accepted_layer', 'magenta'),
         ('Secondary', secondary, 'processed_secondary_foci', 'secondary_layer', 'cyan'),
     ):
         if channel is None:
@@ -551,7 +586,7 @@ def request_voxel_size(file_path):
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     layout.addWidget(buttons)
-    if dialog.exec_() != QDialog.Accepted:
+    if dialog.exec() != QDialog.Accepted:
         return None
     return tuple(field.value() for field in fields)
 
@@ -595,6 +630,7 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
         channels = state.get('channel_roles')
         channels = dict(channels) if channels else None
         spatial = current_spatial_settings()
+        nucleolus_enabled = controls.measure_nucleolus.isChecked()
     except ValueError as error:
         show_error(str(error))
         return
@@ -604,7 +640,8 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
         return
     state["busy"] = True
     close_3d_preview()
-    detect_spots.enabled = False
+    file_button.setEnabled(False)
+    settings_dock.hide()
     refresh_controls()
     viewer.status = f"Processing {len(paths)} file(s)..."
     cancel_event = Event()
@@ -615,6 +652,7 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
                                  spot_size_limits=current_size_limits(),
                                  channel_settings=channels,
                                  colocalization_cutoff_um=spatial.colocalization_cutoff_um,
+                                 nucleolus_enabled=nucleolus_enabled,
                                  voxel_size_overrides=voxel_size_overrides)
     state["worker"] = worker
 
@@ -626,6 +664,7 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
             if outcome.results:
                 state['completed_search'] = search
                 state['completed_channels'] = channels
+                state['completed_nucleolus'] = nucleolus_enabled
                 show_results(outcome.results)
             else:
                 viewer.layers.clear()
@@ -639,6 +678,7 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
                 state.pop('completed_search', None)
                 state.pop('completed_channels', None)
                 controls.counts.setText('No images processed successfully.')
+                controls.counts.show()
                 viewer.text_overlay.text = 'No images processed successfully. See Batch report.'
                 if state.get('channel_previews'):
                     show_channel_preview()
@@ -702,7 +742,7 @@ def start_detection(paths, segmentation_settings=None, spot_search_settings=None
     def on_finished():
         state["busy"] = False
         try:
-            detect_spots.enabled = True
+            file_button.setEnabled(True)
             refresh_controls()
         except RuntimeError:
             pass  # The widget may already have been deleted during shutdown.
@@ -753,6 +793,7 @@ def show_selected_input_channel(event):
         return
     for layer in layers:
         layer.visible = layer is selected
+    viewer.status = f'Previewing {selected.name}'
 
 
 def show_channel_preview(*_):
@@ -780,7 +821,7 @@ def show_channel_preview(*_):
     viewer.dims.set_point(0, preview.image.shape[0] // 2)
     viewer.reset_view()
     viewer.text_overlay.text = f'Channel preview: {preview.path.name}'
-    viewer.status = 'Click a channel in the layer list to preview it, then assign channel roles.'
+    viewer.status = f'{preview.path.name} · {len(preview.labels)} channels'
     refresh_controls()
 
 
@@ -793,7 +834,7 @@ def open_channel_previews(paths):
     event = Event()
     worker = load_channel_previews(paths, cancel_event=event)
     state.update(busy=True, channel_worker=worker)
-    detect_spots.enabled = False
+    file_button.setEnabled(False)
     viewer.status = 'Opening channel previews…'
     refresh_controls()
 
@@ -811,10 +852,14 @@ def open_channel_previews(paths):
             with QSignalBlocker(controls.preview_file):
                 controls.preview_file.clear()
                 for preview in previews:
-                    controls.preview_file.addItem(str(preview.path), preview.path)
-            controls.preview_file.setVisible(len(previews) > 1)
-            controls.counts.setText('Run detection to count foci.')
+                    controls.preview_file.addItem(preview.path.name, preview.path)
+                    controls.preview_file.setItemData(controls.preview_file.count() - 1,
+                                                      str(preview.path), Qt.ToolTipRole)
+            controls.preview_file.show()
+            controls.counts.clear()
+            controls.counts.hide()
             show_channel_preview()
+            settings_dock.show()
         if failures:
             message = '\n'.join(failures)
             batch_report.setPlainText(message)
@@ -826,7 +871,7 @@ def open_channel_previews(paths):
         state.pop('channel_worker', None)
         state['busy'] = False
         if not event.is_set():
-            detect_spots.enabled = True
+            file_button.setEnabled(True)
             refresh_controls()
 
     worker.returned.connect(loaded)
@@ -835,9 +880,15 @@ def open_channel_previews(paths):
     worker.start()
 
 
-@magicgui(file_path={"label": "LSM/CZI Files", "mode": "rm"}, call_button=False)
 def detect_spots(file_path: Sequence[Path]):
     open_channel_previews(file_path)
+
+
+def choose_files():
+    paths, _ = QFileDialog.getOpenFileNames(qt_window, 'Open microscopy images', '',
+                                           'Microscopy images (*.lsm *.czi)')
+    if paths:
+        detect_spots(paths)
 
 
 def handle_file_drop(viewer, paths):
@@ -848,7 +899,6 @@ def handle_file_drop(viewer, paths):
     open_channel_previews(images)
 
 
-@magicgui(call_button="Export CSV")
 def export_csv():
     if "results" not in state:
         show_info("Run detection first.")
@@ -863,6 +913,10 @@ def export_csv():
         analysis_paths = [save_size_bin_counts_csv(state['results'], spatial),
                           save_spatial_analysis_csv(state['results'], spatial),
                           save_colocalization_csv(state['results'])]
+        if any(getattr(result, 'nucleolus_analysis', None) is not None
+               for result in state['results']):
+            analysis_paths.append(save_nucleolus_proximity_csv(
+                state['results'], controls.nucleolus_cutoff.value()))
         viewer.status = "Detection and spatial analysis CSV files saved"
         detected = counted = 0
         for result in state['results']:
@@ -893,7 +947,11 @@ def export_csv():
 
 
 # Slice viewing requests only the selected native-resolution Z plane.
-viewer = napari.Viewer(ndisplay=2)
+register_obsidian()
+get_qapp()
+load_inter()
+viewer = napari.Viewer(title='Foci Detection', ndisplay=2, show=False)
+viewer.theme = 'obsidian'
 def update_status(message):
     event = state.get('cancel_event')
     if event is None or not event.is_set():
@@ -901,36 +959,46 @@ def update_status(message):
 
 
 progress_signals.status.connect(update_status)
-viewer.text_overlay.visible = True
+viewer.text_overlay.visible = False
 viewer.text_overlay.text = "Choose or drop .lsm or .czi files to preview channels"
-qt_window = viewer.window._qt_window
-qt_window.setAcceptDrops(True)
+qt_window = getattr(viewer.window, '_qt_window', None)
+if qt_window is not None:
+    qt_window.setAcceptDrops(True)
 
 
-def dropEvent(event):
-    handle_file_drop(viewer, [url.toLocalFile() for url in event.mimeData().urls()])
-    event.accept()
-
-
-qt_window.dropEvent = dropEvent
-controls = DetectionControls(detect_spots.native, export_csv.native)
+file_button = QPushButton()
+file_button.clicked.connect(choose_files)
+export_button = QPushButton()
+export_button.clicked.connect(export_csv)
+controls = DetectionControls(export_button)
 controls.changed.connect(spot_controls_changed)
 controls.volume_changed.connect(update_spot_selection)
 controls.analysis_changed.connect(update_spot_selection)
 controls.channel_changed.connect(channel_roles_changed)
 controls.view_changed.connect(update_display_view)
 controls.preview_button.clicked.connect(toggle_3d_preview)
-detect_spots.file_path.changed.connect(open_channel_previews)
 controls.preview_file.currentIndexChanged.connect(show_channel_preview)
 viewer.layers.selection.events.active.connect(show_selected_input_channel)
 controls.review_channels.clicked.connect(show_channel_preview)
 controls.run_button.clicked.connect(lambda: start_detection(
     [preview.path for preview in state.get('channel_previews', ())]))
-viewer.window.add_dock_widget(controls, name='Detection', area='right')
+files_dock = viewer.window.add_dock_widget(controls.files, name='Files', area='left')
+settings_dock = viewer.window.add_dock_widget(controls, name='Detection settings', area='right')
+settings_dock.setMinimumWidth(330)
+settings_dock.hide()
 batch_report = QTextEdit()
+batch_report.setObjectName('obsidianReport')
 batch_report.setReadOnly(True)
 batch_report.setPlaceholderText('Batch results and skipped-file reasons will appear here.')
-viewer.window.add_dock_widget(batch_report, name='Batch report', area='bottom')
+report_dock = viewer.window.add_dock_widget(batch_report, name='Batch report', area='bottom')
+report_dock.hide()
+style_chrome(viewer, files_dock, settings_dock, report_dock)
+floating_controls = FloatingControls(viewer, file_button, export_button, controls.run_button,
+                                     settings_dock, report_dock, lambda: request_stop(),
+                                     lambda paths: handle_file_drop(viewer, paths))
+if isinstance(qt_window, QWidget):
+    for sequence, button in (('Ctrl+E', export_button), ('Ctrl+Return', controls.run_button)):
+        QShortcut(QKeySequence(sequence), qt_window).activated.connect(button.click)
 
 
 def request_stop():
@@ -959,6 +1027,7 @@ def main():
 
     signal.signal(signal.SIGINT, interrupt)
     try:
+        viewer.show()
         napari.run()
     finally:
         request_stop()
@@ -967,7 +1036,8 @@ def main():
         state.pop('results', None)
 
 
-qt_window.destroyed.connect(lambda *_: request_stop())
+if qt_window is not None:
+    qt_window.destroyed.connect(lambda *_: request_stop())
 
 if __name__ == "__main__":
     main()

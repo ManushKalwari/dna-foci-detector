@@ -7,7 +7,7 @@ import sys
 
 if __name__ == '__main__':
     multiprocessing.freeze_support()
-    os.environ.setdefault('QT_API', 'pyqt5')
+    os.environ.setdefault('QT_API', 'pyside6')
     if sys.platform == 'darwin':
         log_dir = Path.home() / 'Library' / 'Logs' / 'DNA_Foci_Detector'
     else:

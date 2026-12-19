@@ -44,11 +44,13 @@ class WorkerUITests(unittest.TestCase):
              patch.object(self.app, 'show_error') as errors, \
              patch.object(self.app.traceback, 'print_exception'):
             self.app.start_detection(['sample.czi'])
+            self.assertTrue(self.app.floating_controls.spinner_timer.isActive())
             self.app.state['worker'].finished.connect(loop.quit)
             QTimer.singleShot(5000, loop.quit)
             loop.exec_()
             self.assertFalse(self.app.state['busy'])
-            self.assertTrue(self.app.detect_spots.enabled)
+            self.assertFalse(self.app.floating_controls.spinner_timer.isActive())
+            self.assertTrue(self.app.file_button.isEnabled())
             self.assertEqual(errors.call_count, 1)
             self.assertIn('0/1 images processed; 1 skipped', errors.call_args[0][0])
             report = self.app.batch_report.toPlainText()
@@ -88,7 +90,7 @@ class WorkerUITests(unittest.TestCase):
             self.assertIn(str(Path(name).resolve()), report)
             self.assertIn(reason, report)
         self.assertFalse(self.app.state['busy'])
-        self.assertTrue(self.app.detect_spots.enabled)
+        self.assertTrue(self.app.file_button.isEnabled())
 
     def test_all_successful_batch_reports_completion(self):
         from qtpy.QtCore import QEventLoop, QTimer
@@ -141,7 +143,7 @@ class WorkerUITests(unittest.TestCase):
         labels = args[0]
         self.assertEqual(labels.shape, (16, 32, 32))
         self.assertEqual(kwargs['name'], 'Nuclear boundary')
-        self.assertEqual(self.app.state['boundary_layer'].contour, 1)
+        self.assertEqual(self.app.state['boundary_layer'].contour, 3)
         np.testing.assert_array_equal(kwargs['scale'], (1, 1, 1))
         np.testing.assert_array_equal(kwargs['translate'], (5, 0, 0))
         self.assertEqual(int(labels[0, 0, 0].compute()), 1)
@@ -181,14 +183,16 @@ class WorkerUITests(unittest.TestCase):
         )
         viewer = self.app.viewer
         viewer.reset_mock()
-        viewer.add_image.side_effect = [SimpleNamespace(), SimpleNamespace()]
+        viewer.add_image.side_effect = [SimpleNamespace() for _ in range(4)]
         viewer.add_points.side_effect = [SimpleNamespace(), SimpleNamespace()]
         try:
             self.app.show_results([result])
             names = [call.kwargs['name'] for call in viewer.mock_calls
                      if call[0] in ('add_image', 'add_points')]
-            self.assertEqual(names, ['Channel 1', 'Channel 1 spots',
+            self.assertEqual(names, ['Channel 0', 'Channel 2', 'Channel 1', 'Channel 1 spots',
                                      'Channel 3', 'Channel 3 spots'])
+            self.assertTrue(all(not call.kwargs['visible']
+                                for call in viewer.add_image.call_args_list[:2]))
             _, primary_image, primary_spots = self.app.state['stain_layers'][0]
             _, secondary_image, secondary_spots = self.app.state['stain_layers'][1]
             self.app.controls.stain_view.setCurrentText('Secondary')
@@ -271,7 +275,7 @@ class WorkerUITests(unittest.TestCase):
             loop.exec_()
             self.assertTrue(worker.cancel_event.is_set())
             self.assertFalse(self.app.state['busy'])
-            self.assertTrue(self.app.detect_spots.enabled)
+            self.assertTrue(self.app.file_button.isEnabled())
             errors.assert_not_called()
             results.assert_not_called()
 
@@ -432,7 +436,8 @@ class WorkerUITests(unittest.TestCase):
             ('Channel 0', 'Channel 1', 'Channel 2'),
         ]), patch.object(app.viewer, 'add_image', side_effect=lambda *a, **kw: SimpleNamespace(
             name=kw['name'], visible=kw['visible'])):
-            app.detect_spots.file_path.value = (first, second)
+            with patch.object(app.QFileDialog, 'getOpenFileNames', return_value=([str(first), str(second)], '')):
+                app.file_button.click()
             app.state['channel_worker'].finished.connect(loop.quit)
             QTimer.singleShot(5000, loop.quit)
             loop.exec_()
